@@ -1,0 +1,178 @@
+"""Application factory.
+
+Two API surfaces in one process, deliberately separated:
+
+* ``/api/cms/v1`` - the credit management system. Ledger, limits, billing, fees,
+  loans, block codes, delinquency. Has no concept of a conversation or a ticket.
+* ``/api/crm/v1`` - the relationship layer: support context and service requests.
+  This is where the agent engine attaches; it consumes CMS APIs rather than
+  reaching into CMS tables.
+
+The console under ``/console`` is a static client of these two APIs only. There is
+no server-rendered business state anywhere.
+"""
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+
+from cms.api import (r_accounts, r_admin, r_billing, r_blockcodes, r_config,
+                     r_customers, r_catalogue, r_delinquency, r_disputes, r_fees,
+                     r_jobs, r_actions, r_ledger, r_loans, r_operations, r_search, r_simulator,
+                     r_unhold, r_workbench)
+from cms.core.config import BASE_DIR, settings
+from cms.core.db import init_db
+from cms.core.errors import ApiError
+from crm.api import router as crm_router
+
+logger = logging.getLogger(__name__)
+
+TAGS_METADATA = [
+    {"name": "Customer Management", "description": "Relationships and per-program customers."},
+    {"name": "Authorisation", "description": "Spend requests. Places a hold; posts nothing."},
+    {"name": "Settlement", "description": "Settlement of an authorisation. This is where the ledger moves."},
+    {"name": "Waivers", "description": "Fee, charge and EMI interest waivers, gated by program policy."},
+    {"name": "Account Management", "description": "Lifecycle, closure readiness, account 360."},
+    {"name": "Limit Management", "description": "Allocation, holds, consumption, over-limit."},
+    {"name": "Transaction Management", "description": "Append-only ledger, authorise/settle/reverse."},
+    {"name": "Bill Management", "description": "Statements, minimum due, repayments, ageing."},
+    {"name": "Fee and Charges Management", "description": "Programme-configured fees, GST, waivers."},
+    {"name": "EMI and Loan Management", "description": "Quotes, conversions, schedules, foreclosure."},
+    {"name": "Block Code Management", "description": "Function matrices, application, effective restrictions."},
+    {"name": "Delinquency Management", "description": "DPD ageing, buckets, NPA staging."},
+    {"name": "Configuration", "description": "Programmes, fee definitions, versioned policies."},
+    {"name": "Search", "description": "Resolve a numeric id to its record."},
+    {"name": "Catalogue", "description": "Query, request and complaint types with their workflow."},
+    {"name": "Unhold", "description": "Voice agents, sessions and their footprint."},
+    {"name": "Simulator", "description": "Sandbox book driven by the real EOD/SOD batch."},
+    {"name": "Teams", "description": "User-defined groups that own the work."},
+    {"name": "Queries", "description": "Answer and log every customer question."},
+    {"name": "Service Requests", "description": "Catalogue-driven requests and complaints."},
+    {"name": "Disputes", "description": "Chargebacks, provisional credits and hold resolution."},
+    {"name": "Batch - End of Day", "description": "EOD and SOD job runs, sequences and day types."},
+    {"name": "Operations", "description": "Idempotent operation read-back."},
+    {"name": "CRM - Service Requests", "description": "Support workspace and request queue."},
+    {"name": "Workbench", "description": "Home, collections, audit trail, statement e-mails, rewards, disputes register."},
+]
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if settings.environment not in ("local", "test"):
+        if not settings.actor_secret:
+            raise RuntimeError(
+                "CMS_ACTOR_SECRET must be configured in non-local environments"
+            )
+        if not settings.enforce_rbac:
+            raise RuntimeError(
+                "CMS_ENFORCE_RBAC=1 must be enabled in non-local environments"
+            )
+    init_db()
+    yield
+
+
+PUBLIC_PATHS = ("/health", "/console", "/docs", "/openapi.json", "/redoc")
+
+
+async def _auth_middleware(request, call_next):
+    """Verify the caller once, for every API route.
+
+    Authentication is global so a new endpoint cannot accidentally ship without
+    it; authorisation (which module/feature) stays per route.
+    """
+    path = request.scope.get("path", "")
+    if path.startswith("/api"):
+        from cms.core.security import authenticate
+
+        try:
+            authenticate(x_actor=request.headers.get("X-Actor"),
+                         x_actor_signature=request.headers.get("X-Actor-Signature"))
+        except ApiError as exc:
+            # Exception handlers do not run for middleware, so answer here.
+            return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+    return await call_next(request)
+
+
+async def _alias_middleware(request, call_next):
+    """Accept a numeric id anywhere a canonical id would go."""
+    if request.method in ("GET", "POST", "PATCH", "PUT", "DELETE"):
+        path = request.scope.get("path", "")
+        if path.startswith("/api/") and any(part.isdigit() for part in path.split("/")):
+            from cms.api.aliasing import rewrite
+            from cms.core.db import SessionLocal
+
+            session = SessionLocal()
+            try:
+                rewritten = rewrite(path, session)
+            except Exception:  # a lookup failure must not fail the request
+                logger.exception("alias rewrite failed for %s; using the path as given",
+                                 path)
+                rewritten = None
+            finally:
+                session.close()
+            if rewritten:
+                request.scope["path"] = rewritten
+                request.scope["raw_path"] = rewritten.encode()
+    return await call_next(request)
+
+
+app = FastAPI(
+    lifespan=lifespan,
+    title=settings.app_name,
+    version="2.0.0",
+    description=(
+        "Unstop — API-first credit management system for card, loan, and "
+        "credit-line-on-UPI programmes.\n\n"
+        "**Money on the wire is integer paise** with a `_paise` suffix. "
+        "**Mutations accept an `Idempotency-Key`** and return an `operation_id`; "
+        "`GET /operations/{id}` reads back what actually happened."
+    ),
+    openapi_tags=TAGS_METADATA,
+    docs_url="/docs" if settings.expose_docs else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if settings.expose_docs else None,
+)
+
+app.middleware("http")(_auth_middleware)
+app.middleware("http")(_alias_middleware)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(ApiError)
+async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+
+
+@app.get("/health", tags=["Operations"], summary="Liveness and build info")
+def health():
+    return {"status": "ok", "app": settings.app_name, "version": "1.0.0",
+            "environment": settings.environment, "currency": settings.default_currency}
+
+
+for module in (r_customers, r_accounts, r_admin, r_ledger, r_billing, r_fees, r_loans,
+               r_blockcodes, r_delinquency, r_config, r_jobs, r_disputes,
+               r_actions, r_catalogue, r_search, r_simulator, r_unhold,
+               r_workbench, r_operations):
+    app.include_router(module.router, prefix=settings.api_prefix)
+
+app.include_router(crm_router, prefix="/api")
+
+WEB_DIR = BASE_DIR / "crm" / "web"
+if WEB_DIR.exists():
+    app.mount("/console", StaticFiles(directory=WEB_DIR, html=True), name="console")
+
+
+@app.get("/", include_in_schema=False)
+def root() -> RedirectResponse:
+    return RedirectResponse(url="/console/")

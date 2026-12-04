@@ -1,0 +1,82 @@
+"""Stable identifiers.
+
+Prefixed UUIDs: readable in logs and UI, collision-free, and never derived from
+PII. Nothing customer-supplied is ever used as an identifier.
+"""
+from __future__ import annotations
+
+import uuid
+
+PREFIXES = {
+    "customer": "cust",
+    "address": "addr",
+    "ovd": "ovd",
+    "consent": "cons",
+    "program": "prog",
+    "account": "acc",
+    "form_factor": "ff",
+    "card": "card",
+    "limit": "lim",
+    "limit_audit": "lima",
+    "client": "cli",
+    "relationship": "rel",
+    "product": "prd",
+    "voucher": "vch",
+    "cycle": "cyc",
+    "day_run": "day",
+    "apportionment": "apt",
+    "dispute": "dsp",
+    "team": "team",
+    "user": "usr",
+    "membership": "mem",
+    "catalogue": "cat",
+    "simulation": "sim",
+    "channel_limit": "chl",
+    "upi_handle": "upi",
+    "recent_view": "rcv",
+    "voice_agent": "agt",
+    "voice_session": "vsn",
+    "voice_action": "vact",
+    "sim_link": "siml",
+    "job_run": "job",
+    "sequence": "seq",
+    "snapshot": "snp",
+    "finance_charge": "fc",
+    "late_charge": "lpc",
+    "entry": "ent",
+    "ledger_account": "led",
+    "authorisation": "auth",
+    "settlement": "stl",
+    "waiver": "wv",
+    "bill": "bill",
+    "fee_definition": "feed",
+    "fee_charge": "fee",
+    "policy": "pol",
+    "block_code": "blk",
+    "block_applied": "blka",
+    "loan": "loan",
+    "installment": "emi",
+    "foreclosure": "fcl",
+    "delinquency": "dlq",
+    "bucket": "bkt",
+    "operation": "op",
+    "service_request": "sr",
+    "quote": "qte",
+    "event": "evt",
+    "ots": "ots",
+    "access_policy": "acp",
+    "access_role": "rol",
+    "access_team": "atm",
+    "access_user": "aus",
+    "beneficiary": "ben",
+    "collection_assignment": "cola",
+    "collection_action": "colx",
+    "communication": "comm",
+    "voice_turn": "vtrn",
+    "reward": "rwd",
+}
+
+
+def new(kind: str) -> str:
+    prefix = PREFIXES.get(kind, kind[:4])
+    return f"{prefix}_{uuid.uuid4().hex[:24]}"

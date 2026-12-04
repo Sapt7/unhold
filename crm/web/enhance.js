@@ -1,0 +1,1223 @@
+/* Module enhancements, loaded after workbench.js.
+   Account 360 header, actions, rewards & statements; transactions; requests
+   (ownership, SLA, escalation); approvals (bulk, age, effect preview); policies
+   (form view, versions, diff, maker-checker); program metrics; voice transcripts;
+   access matrix & change log; client-wide account blocks. Then boot. */
+
+const SR_URL = (accId) => `${CMS}/accounts/${accId}/service-requests`;
+
+async function raiseSR(code, parameters, description) {
+  return api(SR_URL(state.accountId), { method: "POST", body: { catalogue_code: code, description: description || humanize(code), parameters } });
+}
+
+function srResultToast(out, okText) {
+  const r = out?.request || out?.service_request || out;
+  const status = r?.status || r?.service_request_status;
+  if (status === "PENDING_APPROVAL") toast(`${okText} — sent for approval (#${r.number || ""}).`, "ok");
+  else toast(`${okText}.`, "ok");
+  return r;
+}
+
+/* ---------------- Account 360: header ---------------- */
+
+function accountStatusPill(c) {
+  const st = c.account.account_status; const lc = c.account.account_lifecycle;
+  const blocked = c.restrictions?.effective;
+  const label = st !== "ACTIVE" ? st : (lc && lc !== "ACTIVE" ? lc : "ACTIVE");
+  return `${badge(label)}${blocked ? ` <span class="badge bad" title="${esc(blocked.description || "")}">🔒 ${esc(humanize(blocked.alias))}</span>` : ""}`;
+}
+
+function usageBar(l) {
+  const total = Math.max(l.total_paise || 0, 1);
+  const holds = (l.total_holds_paise ?? ((l.authorisation_hold_paise || 0) + (l.dispute_hold_paise || 0) + (l.surplus_hold_paise || 0) + (l.emi_hold_paise || 0)));
+  const usedPct = Math.min(100, ((l.used_paise || 0) / total) * 100);
+  const heldPct = Math.min(100 - usedPct, (holds / total) * 100);
+  const hot = usedPct + heldPct > 90;
+  return `<div class="usage">
+    <div class="usage-bar ${hot ? "hot" : ""}" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(usedPct + heldPct)}" aria-label="Limit used">
+      <span class="used" style="width:${usedPct}%"></span><span class="held" style="width:${heldPct}%"></span></div>
+    <div class="usage-legend"><span><i style="background:var(--brand)"></i>Used ${money(l.used_paise)}</span>
+      ${holds ? `<span title="Authorisation ${money(l.authorisation_hold_paise)} · Dispute ${money(l.dispute_hold_paise)} · Surplus ${money(l.surplus_hold_paise)} · EMI ${money(l.emi_hold_paise)}"><i style="background:var(--amber)"></i>Held ${money(holds)}</span>` : ""}
+      <span><i style="background:var(--line-strong)"></i>Available ${money(l.open_to_buy_paise)}</span></div></div>`;
+}
+
+const ACTION_GROUPS = [
+  ["Money", [
+    ["post_payment", "post-payment", "Post a payment"],
+    ["emi_conversion", "emi-convert", "Convert purchases to EMI"],
+    ["log_waiver", "waiver", "Waive a fee (approval)"],
+    ["emi_interest_waiver", "emi-interest-waiver", "Waive EMI interest (approval)"],
+    ["raise_chargeback", "chargeback", "Raise a chargeback (approval)"],
+    ["surplus_withdrawal", "surplus-withdrawal", "Refund surplus to bank (approval)"],
+    ["rewards", "rewards-redeem", "Redeem reward points"],
+  ]],
+  ["Limits", [
+    ["limit_increase", "limit", "Increase credit limit (approval)"],
+    ["limit_decrease", "limit-decrease", "Decrease credit limit"],
+    ["channel_controls", "channel-controls", "Channel controls"],
+  ]],
+  ["Cards", [
+    ["card_lock", "card-lock", "Lock card (temporary)"],
+    ["card_lock", "card-unlock", "Unlock card (approval)"],
+    ["card_pin", "card-pin", "Send PIN-set link"],
+    ["card_block", "card-block-perm", "Block card permanently", true],
+    ["card_replacement", "card-replace", "Replace card (approval)"],
+    ["supplementary_card", "supp-card", "Supplementary card (approval)"],
+    ["addon_card", "addon-card", "Add-on card (approval)"],
+  ]],
+  ["Statements & contact", [
+    ["statement_email", "statement", "E-mail or download a statement"],
+    ["contact_update", "contact-update", "Update mobile or e-mail"],
+    ["contact_update", "address-change", "Update address"],
+  ]],
+  ["Account", [
+    ["account_closure", "closure", "Close account (approval)", true],
+  ]],
+];
+
+renderSupport = function renderSupportWB() {
+  const c = state.context;
+  if (!c) return;
+  const bal = c.balance; const l = c.limits;
+  const bill = (c.bills || []).find((b) => b.is_current) || (c.bills || [])[0];
+  const dl = c.delinquency || { dpd: 0 };
+  const billOpen = bill && !["TOTAL_PAID", "OVERDUE_TOTAL_PAID"].includes(bill.bill_status);
+  const dueSoon = billOpen && bill.payment_due_date && (new Date(bill.payment_due_date) - Date.now()) / 864e5;
+  const menu = ACTION_GROUPS.map(([g, items]) => {
+    const rows = items.filter(([f]) => canFeature("support", f)).map(([, key, label, danger]) =>
+      `<button class="dropdown-item ${danger ? "danger" : ""}" data-a360-modal="${key}">${esc(label)}</button>`).join("");
+    return rows ? `<div class="dropdown-section">${esc(g)}</div>${rows}` : "";
+  }).join("");
+  const accounts = state.profile?.accounts || [];
+  $("#support-body").innerHTML = `
+    <div class="card" style="margin-bottom:14px">
+      <div class="acct-head">
+        <div>
+          <div class="acct-title"><h2>${esc(c.customer.full_name)}</h2>${accountStatusPill(c)}</div>
+          <div class="acct-meta">${esc(c.program?.program_name || c.account.program_id)} · #${esc(String(c.account.number ?? "—"))} · ${esc(c.customer.customer_cif)} · ${esc(c.customer.mobile_number)}</div>
+          ${accounts.length > 1 ? `<div class="btn-row" style="margin-top:8px">${accounts.map((a) => `<button class="pill ${a.account_id === state.accountId ? "is-active" : ""}" data-account="${esc(a.account_id)}">${esc(a.program_name || a.program_id)} · #${esc(String(a.account_number ?? "—"))}</button>`).join("")}</div>` : ""}
+        </div>
+        <div class="acct-actions">
+          ${canFeature("support", "post_payment") ? `<button class="btn" data-a360-modal="post-payment">Post payment</button>` : ""}
+          ${canFeature("support", "statement_email") && (c.bills || []).length ? `<button class="btn btn-secondary" data-a360-modal="statement">Statement</button>` : ""}
+          ${menu ? `<div class="dropdown"><button class="btn btn-secondary" type="button" data-dropdown-toggle="a360-actions-menu" aria-haspopup="menu">More actions ▾</button>
+            <div class="dropdown-menu" id="a360-actions-menu" hidden style="right:0;left:auto">${menu}</div></div>` : ""}
+        </div>
+      </div>
+      <div class="acct-stats">
+        <div class="stat"><div class="stat-label">Credit limit</div>
+          <div class="stat-value" style="font-size:18px">${money(l.open_to_buy_paise)} <span class="muted" style="font-size:12px;font-weight:500">available of ${money(l.total_paise)}</span></div>
+          ${usageBar(l)}</div>
+        <div class="stat"><div class="stat-label">Total outstanding</div><div class="stat-value">${money(bal.total_outstanding_paise)}</div>
+          <div class="stat-note">Billed ${money(bal.billed_outstanding_paise)} · Unbilled ${money(bal.unbilled_outstanding_paise)}</div></div>
+        <div class="stat"><div class="stat-label">Next payment due</div>
+          <div class="stat-value" style="${dueSoon != null && dueSoon < 0 ? "color:var(--red)" : dueSoon != null && dueSoon < 4 ? "color:var(--amber)" : ""}">${billOpen ? shortDate(bill.payment_due_date) : "—"}</div>
+          <div class="stat-note">${billOpen ? `Min ${money(bill.minimum_amount_due_paise)} · Total ${money(bill.total_amount_due_paise)}` : bill ? "Statement paid" : "No statement yet"}</div></div>
+        <div class="stat"><div class="stat-label">Days past due</div>
+          <div class="stat-value"><span class="dpd ${dpdClass(dl.dpd)}">${dl.dpd || 0}</span></div>
+          <div class="stat-note">${dl.dpd ? `${esc(humanize(dl.bucket))} · ${money(dl.overdue_amount_paise)} overdue` : "Current"}</div></div>
+        <div class="stat"><div class="stat-label">Surplus</div>
+          <div class="stat-value" style="${(bal.surplus_paise || 0) > 0 ? "color:var(--green)" : ""}">${money(bal.surplus_paise || 0)}</div>
+          <div class="stat-note">${(bal.surplus_paise || 0) > 0 ? "Held for the customer" : "No excess credit"}</div></div>
+      </div>
+    </div>
+    ${accountTabBar()}
+    <div id="account-panel"></div>`;
+  renderAccountPanel();
+  renderCrumbs();
+};
+
+/* tabs: rename bills, add rewards; make tabs proper tablists */
+ACCOUNT_TABS.forEach((t) => { if (t[0] === "bills") t[1] = "Statements"; });
+if (!ACCOUNT_TABS.some((t) => t[0] === "rewards")) ACCOUNT_TABS.splice(ACCOUNT_TABS.length - 1, 0, ["rewards", "Rewards"]);
+
+accountTabBar = function accountTabBarWB() {
+  return `<div class="btn-row" role="tablist" aria-label="Account sections" style="margin-bottom:14px">
+    ${ACCOUNT_TABS.map(([key, label]) => `<button class="pill ${state.accountTab === key ? "is-active" : ""}" role="tab"
+      aria-selected="${state.accountTab === key}" tabindex="${state.accountTab === key ? 0 : -1}" data-account-tab="${key}">${label}</button>`).join("")}
+  </div>`;
+};
+
+const _renderAccountPanel = renderAccountPanel;
+renderAccountPanel = async function renderAccountPanelWB() {
+  const panel = document.getElementById("account-panel");
+  if (!panel || !state.context) return;
+  if (!state.drill && state.accountTab === "rewards") {
+    panel.innerHTML = skeleton("table", 5);
+    try { return await renderRewardsTab(panel, state.context); } catch (e) { panel.innerHTML = errorCard(e); return; }
+  }
+  if (!state.drill && ["ledgers", "transactions", "apportionment", "bills", "loans", "form-factors", "channels", "requests"].includes(state.accountTab)) {
+    panel.innerHTML = skeleton("table", 6);
+  }
+  return _renderAccountPanel();
+};
+
+/* limits card: usage bar, holds collapsed */
+limitsCard = function limitsCardWB(c) {
+  const l = c.limits;
+  const holds = [["Authorisation holds", l.authorisation_hold_paise], ["Dispute hold", l.dispute_hold_paise], ["Surplus hold", l.surplus_hold_paise], ["EMI hold", l.emi_hold_paise]];
+  return `<div class="card" style="margin-top:16px">
+    <div class="card-head"><h2>Limits &amp; availability</h2><span class="muted mono">Available ${money(l.open_to_buy_paise)}</span></div>
+    ${usageBar(l)}
+    <div class="grid grid-3" style="gap:0 24px;margin-top:10px">
+      <div class="list-row"><span class="k">Credit limit</span><span class="v strong">${money(l.total_paise)}</span></div>
+      <div class="list-row"><span class="k">Cash limit</span><span class="v">${money(l.cash_total_paise)}</span></div>
+      <div class="list-row"><span class="k">Cash available</span><span class="v strong">${money(l.cash_open_to_buy_paise)}</span></div>
+    </div>
+    <details class="unstop-expand" style="margin-top:10px"><summary>Holds (${money(holds.reduce((a, [, v]) => a + (v || 0), 0))})</summary>
+      <div class="expand-body">${holds.map(([k, v]) => `<div class="list-row"><span class="k">${k}</span><span class="v">${money(v)}</span></div>`).join("")}
+      <p class="hint">Available = limit − used − holds. An EMI conversion moves used into the EMI hold until instalments bill.</p></div></details>
+  </div>`;
+};
+
+/* statements tab: e-mail delivery & download per statement */
+renderBillsTab = async function renderBillsTabWB(panel, c) {
+  const [data, comms] = await Promise.all([
+    api(`${CMS}/accounts/${c.account.account_id}/bills`),
+    api(`${CMS}/communications?account_id=${encodeURIComponent(c.account.account_id)}`).catch(() => ({ items: [] })),
+  ]);
+  const bills = data.items || [];
+  const byBill = {};
+  for (const m of comms.items || []) (byBill[m.bill_id] = byBill[m.bill_id] || []).push(m);
+  const pdfFor = Object.fromEntries((c.bills || []).map((b) => [b.bill_id, b.statement_pdf_url]));
+  const canMail = canFeature("support", "statement_email");
+  const tone = (s) => s === "BOUNCED" ? "bad" : s === "OPENED" || s === "DELIVERED" ? "ok" : "warn";
+  panel.innerHTML = `<div class="card"><div class="card-head"><h2>Statements</h2><span class="muted">E-mail delivery shown per statement</span></div>
+    <div class="table-wrap"><table class="data">
+      <thead><tr><th>#</th><th>Statement</th><th>Due date</th><th class="num">Total due</th><th class="num">Minimum</th><th class="num">Paid</th><th>Status</th><th>Last e-mail</th><th></th></tr></thead>
+      <tbody>${bills.map((b) => {
+        const last = (byBill[b.bill_id] || [])[0];
+        const pdf = pdfFor[b.bill_id] || b.statement_pdf_url;
+        return `<tr class="row-link ${b.bill_status && b.bill_status.startsWith("OVERDUE") && !b.bill_status.endsWith("TOTAL_PAID") ? "row-overdue" : ""}" data-drill-kind="bill" data-drill-id="${esc(b.bill_id)}">
+          <td class="mono">#${esc(String(b.number ?? b.bill_number))}</td><td>${shortDate(b.statement_date)}</td><td>${shortDate(b.payment_due_date)}</td>
+          <td class="num">${money(b.total_amount_due_paise)}</td><td class="num">${money(b.minimum_amount_due_paise)}</td><td class="num">${money(b.amount_paid_paise)}</td>
+          <td>${badge(b.bill_status)}</td>
+          <td>${last ? `${badge(last.delivery_status, tone(last.delivery_status))}<div class="muted" style="font-size:11px">${esc(last.recipient || "")} · ${esc(ageWords(last.sent_at || last.created_at))}</div>` : `<span class="muted">Not sent</span>`}</td>
+          <td><div class="row-actions">${pdf ? `<a class="btn btn-secondary btn-sm" href="${esc(pdf)}" target="_blank" rel="noreferrer" data-stop="1">PDF</a>` : ""}
+            ${canMail ? `<button class="btn btn-secondary btn-sm" data-resend-bill="${esc(b.bill_id)}" data-stop="1">E-mail</button>` : ""}</div></td></tr>`;
+      }).join("") || `<tr><td colspan="9">${emptyCta({ icon: "mail", title: "No statements yet", text: "The first statement is generated on the next cycle date." })}</td></tr>`}</tbody>
+    </table></div></div>`;
+};
+/* Controls inside a clickable row must not also open the row: hide the row's
+   drill attributes for the duration of this click only. */
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("[data-stop]")) return;
+  const row = e.target.closest("[data-drill-kind],[data-ops-sr-open]");
+  if (!row) return;
+  const saved = ["data-drill-kind", "data-ops-sr-open"].map((a) => [a, row.getAttribute(a)]).filter(([, v]) => v !== null);
+  saved.forEach(([a]) => row.removeAttribute(a));
+  setTimeout(() => saved.forEach(([a, v]) => row.setAttribute(a, v)), 0);
+}, true);
+
+/* rewards tab */
+async function renderRewardsTab(panel, c) {
+  const r = await api(`${CMS}/accounts/${c.account.account_id}/rewards`);
+  if (!r.offered) {
+    panel.innerHTML = `<div class="card">${emptyCta({ icon: "layers", title: "This program has no rewards", text: "Rewards are switched on per program by a REWARDS policy." })}</div>`;
+    return;
+  }
+  const rules = r.policy?.rules || {};
+  panel.innerHTML = `
+    <div class="kpis">
+      <div class="kpi ok"><span class="l">Points balance</span><span class="v">${r.points_balance.toLocaleString("en-IN")}</span><span class="n">Worth ${money(r.cash_value_paise)}</span></div>
+      <div class="kpi"><span class="l">Earned</span><span class="v">${r.earned_points.toLocaleString("en-IN")}</span><span class="n">${esc(rules.earn_points_per_100_inr)} pts per ₹100 spent</span></div>
+      <div class="kpi"><span class="l">Redeemed</span><span class="v">${r.redeemed_points.toLocaleString("en-IN")}</span><span class="n">₹${(rules.redemption_paise_per_point / 100).toFixed(2)} per point</span></div>
+      <div class="kpi"><span class="l">Reversed</span><span class="v">${r.reversed_points.toLocaleString("en-IN")}</span><span class="n">Taken back on refunds</span></div>
+    </div>
+    <div class="card"><div class="card-head"><h2>Points history</h2>
+      ${canFeature("support", "rewards") ? `<button class="btn btn-sm" data-a360-modal="rewards-redeem" ${r.points_balance < r.min_redemption_points ? `disabled title="Minimum redemption is ${r.min_redemption_points} points"` : ""}>Redeem points</button>` : ""}</div>
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th>When</th><th>Type</th><th>Source</th><th class="num">Spend</th><th class="num">Points</th><th class="num">Cash value</th><th>By</th></tr></thead>
+        <tbody>${r.entries.map((x) => `<tr>
+          <td class="muted">${shortDateTime(x.created_at)}</td><td>${badge(x.entry_type, x.entry_type === "EARN" ? "ok" : x.entry_type === "REDEEM" ? "brand" : "warn")}</td>
+          <td>${esc(x.narrative || humanize(x.source_type))}</td><td class="num">${x.spend_paise ? money(x.spend_paise) : "—"}</td>
+          <td class="num strong" style="color:${x.points > 0 ? "var(--green)" : "var(--red)"}">${x.points > 0 ? "+" : ""}${x.points.toLocaleString("en-IN")}</td>
+          <td class="num">${x.cash_value_paise ? money(x.cash_value_paise) : "—"}</td><td class="mono">${esc(x.actor || "system")}</td></tr>`).join("")
+          || `<tr><td colspan="7" class="muted">No points yet. Points are earned on settled purchases.</td></tr>`}</tbody>
+      </table></div></div>`;
+}
+
+/* ---------------- Account 360: new actions ---------------- */
+
+const _openA360ActionModal = openA360ActionModal;
+openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) {
+  const c = state.context;
+  if (!c) return;
+  const cards = c.cards || [];
+  const cardOpts = (filter = () => true) => cards.filter(filter).map((k) =>
+    `<option value="${esc(k.card_id)}">${esc(k.network)} •••• ${esc(k.last_four)} · ${esc(humanize(k.status))}</option>`).join("");
+  const today = new Date().toISOString().slice(0, 10);
+  const f = (inner, label, danger) => `<form data-form="x-a360-${action}" class="form-grid">${inner}
+    <div class="full"><button class="btn ${danger ? "btn-danger" : ""}" type="submit">${label}</button></div></form>`;
+  const bill = (c.bills || []).find((b) => b.is_current) || (c.bills || [])[0];
+  switch (action) {
+    case "post-payment":
+      return showHtmlModal("Post a payment", f(`
+        <p class="hint full">Outstanding ${money(c.balance.total_outstanding_paise)}${bill ? ` · minimum due ${money(bill.minimum_amount_due_paise)} by ${shortDate(bill.payment_due_date)}` : ""}. The payment is apportioned immediately.</p>
+        <div class="field"><label for="pp-a">Amount (INR)</label><input id="pp-a" name="amount" type="number" step="0.01" min="1" required value="${inrInput(bill?.minimum_amount_due_paise)}" /></div>
+        <div class="field"><label for="pp-c">Channel</label><select id="pp-c" name="channel">${["UPI", "NEFT", "IMPS", "PG", "BBPS", "CHEQUE"].map((x) => `<option>${x}</option>`).join("")}</select></div>
+        <div class="field full"><label for="pp-r">Reference (UTR / txn ID)</label><input id="pp-r" name="external_ref" placeholder="e.g. UTR 4421…" /></div>`, "Post payment"));
+    case "emi-convert": {
+      const eligible = (state.ledger || []).filter((e) => e.direction === "D" && e.ledger_code === "PRINCIPAL" && e.due_amount_paise > 0 && !e.is_billed);
+      return showHtmlModal("Convert purchases to EMI", eligible.length ? f(`
+        <p class="hint full">Pick unbilled purchases. You'll see the EMI, interest and fee before anything is booked.</p>
+        <div class="field full"><label>Purchases</label><div style="display:flex;flex-direction:column;gap:4px;max-height:200px;overflow:auto">
+          ${eligible.map((e) => `<label class="rbac-feat"><input type="checkbox" name="entry_ids" value="${esc(e.entry_id)}" ${preset.entryId === e.entry_id || (!preset.entryId && eligible.length === 1) ? "checked" : ""} />
+            ${money(e.due_amount_paise)} · ${esc(e.merchant_name || e.narrative || "Purchase")} · ${shortDate(e.value_date)}</label>`).join("")}</div></div>
+        <div class="field"><label for="emi-t">Tenure</label><select id="emi-t" name="tenure_months">${[3, 6, 9, 12, 18, 24].map((t) => `<option value="${t}" ${t === 6 ? "selected" : ""}>${t} months</option>`).join("")}</select></div>`, "Get quote")
+        : emptyCta({ icon: "layers", title: "Nothing to convert", text: "Only unbilled purchases can be converted to EMI." }));
+    }
+    case "limit-decrease":
+      return showHtmlModal("Decrease credit limit", f(`
+        <p class="hint full">Current limit ${money(c.limits.total_paise)} · used ${money(c.limits.used_paise)}. Takes effect immediately.</p>
+        <div class="field"><label for="ld-a">New limit (INR)</label><input id="ld-a" name="new_limit" type="number" step="100" min="${Math.ceil((c.limits.used_paise || 0) / 100)}" max="${Math.floor(c.limits.total_paise / 100) - 1}" required /></div>
+        <div class="field"><label for="ld-r">Reason</label><input id="ld-r" name="reason" required value="Customer requested a lower limit" /></div>`, "Decrease limit"));
+    case "statement":
+      return showHtmlModal("E-mail or download a statement", (c.bills || []).length ? f(`
+        <div class="field full"><label for="st-b">Statement</label><select id="st-b" name="bill_id">${c.bills.map((b) => `<option value="${esc(b.bill_id)}" data-pdf="${esc(b.statement_pdf_url || "")}">${shortDate(b.statement_date)} · due ${shortDate(b.payment_due_date)} · ${money(b.total_amount_due_paise)}</option>`).join("")}</select></div>
+        <p class="hint full">E-mailed to ${esc(c.customer.email || "— no e-mail on file (will bounce)")}.</p>
+        <div class="full btn-row"><button class="btn btn-secondary" type="button" data-statement-download="1">Download PDF</button></div>`, "E-mail statement")
+        : `<p class="hint">No statements yet.</p>`);
+    case "contact-update":
+      return showHtmlModal("Update mobile or e-mail", f(`
+        <div class="field"><label for="cu-m">Mobile</label><input id="cu-m" name="mobile" inputmode="numeric" pattern="[6-9][0-9]{9}" value="${esc(c.customer.mobile_number || "")}" /></div>
+        <div class="field"><label for="cu-e">E-mail</label><input id="cu-e" name="email" type="email" value="${esc(c.customer.email || "")}" /></div>
+        <p class="hint full">Statements and alerts go to these from now on.</p>`, "Update contact"));
+    case "address-change":
+      return showHtmlModal("Update address", f(`
+        <div class="field"><label for="ad-t">Address type</label><select id="ad-t" name="address_type"><option>CURRENT</option><option>DELIVERY</option><option>PERMANENT</option></select></div>
+        <div class="field full"><label for="ad-1">Line 1</label><input id="ad-1" name="line1" required /></div>
+        <div class="field full"><label for="ad-2">Line 2</label><input id="ad-2" name="line2" /></div>
+        <div class="field"><label for="ad-c">City</label><input id="ad-c" name="city" required /></div>
+        <div class="field"><label for="ad-s">State</label><input id="ad-s" name="state" required /></div>
+        <div class="field"><label for="ad-p">PIN code</label><input id="ad-p" name="pincode" required pattern="[1-9][0-9]{5}" inputmode="numeric" /></div>`, "Update address"));
+    case "card-pin":
+      return showHtmlModal("Send PIN-set link", cards.length ? f(`
+        <div class="field full"><label for="pin-c">Card</label><select id="pin-c" name="card_id">${cardOpts((k) => !["PERM_BLOCKED", "REPLACED", "CLOSED"].includes(k.status))}</select></div>
+        <p class="hint full">A one-time link valid for 15 minutes is sent to the registered mobile.</p>`, "Send link") : `<p class="hint">No cards on this account.</p>`);
+    case "card-lock":
+      return showHtmlModal("Lock card", cards.length ? f(`
+        <div class="field full"><label for="lk-c">Card</label><select id="lk-c" name="card_id">${cardOpts((k) => ["ACTIVATED", "ACTIVE", "ISSUED"].includes(k.status))}</select></div>
+        <div class="field full"><label for="lk-r">Reason</label><input id="lk-r" name="reason" value="Customer misplaced card" /></div>
+        <p class="hint full">Blocks all spends immediately. Unlocking needs an approval.</p>`, "Lock card") : `<p class="hint">No cards on this account.</p>`);
+    case "card-unlock": {
+      const locked = cards.filter((k) => /TEMP/.test(k.status || ""));
+      return showHtmlModal("Unlock card", locked.length ? f(`
+        <div class="field full"><label for="ul-c">Card</label><select id="ul-c" name="card_id">${cardOpts((k) => /TEMP/.test(k.status || ""))}</select></div>
+        <div class="field full"><label for="ul-r">Reason</label><input id="ul-r" name="reason" required value="Card found by customer" /></div>`, "Send for approval")
+        : emptyCta({ icon: "lock", title: "No locked cards", text: "Only temporarily blocked cards can be unlocked." }));
+    }
+    case "rewards-redeem": {
+      const r = await api(`${CMS}/accounts/${c.account.account_id}/rewards`).catch(() => null);
+      if (!r?.offered) return showHtmlModal("Redeem reward points", `<p class="hint">This program has no rewards.</p>`);
+      const rate = r.policy.rules.redemption_paise_per_point;
+      return showHtmlModal("Redeem reward points", f(`
+        <p class="hint full">${r.points_balance.toLocaleString("en-IN")} points available (minimum ${r.min_redemption_points}). Each point is worth ₹${(rate / 100).toFixed(2)} as a statement credit.</p>
+        <div class="field"><label for="rw-p">Points</label><input id="rw-p" name="points" type="number" min="${r.min_redemption_points}" max="${r.points_balance}" step="1" required value="${r.points_balance}" data-rate="${rate}" /></div>
+        <div class="field"><label>Statement credit</label><input id="rw-v" readonly value="${money(r.points_balance * rate)}" /></div>`, "Redeem"));
+    }
+    case "chargeback":
+      await _openA360ActionModal(action);
+      if (preset.entryId) {
+        const sel = $("#cb-entry-select");
+        if (sel) { sel.value = preset.entryId; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      }
+      return;
+    default:
+      return _openA360ActionModal(action);
+  }
+};
+
+document.addEventListener("input", (e) => {
+  if (e.target.id === "rw-p") { const v = $("#rw-v"); if (v) v.value = money((Number(e.target.value) || 0) * Number(e.target.dataset.rate)); }
+});
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-statement-download]")) {
+    const opt = $("#st-b")?.selectedOptions?.[0];
+    if (opt?.dataset.pdf) window.open(opt.dataset.pdf, "_blank", "noopener"); else toast("No PDF available for this statement.", "error");
+  }
+});
+
+/* ---------------- Transactions ---------------- */
+
+const TX_COLUMNS = [
+  ["code", "Code"], ["type", "Type"], ["drcr", "Dr / Cr"], ["amount", "Amount"], ["billing", "Billing amount"],
+  ["due", "Due"], ["book", "Book date"], ["value", "Value date"], ["billed", "Bill status"], ["merchant", "Merchant / narrative"], ["actions", "Actions"],
+];
+function txCols() {
+  try { return JSON.parse(localStorage.getItem("unstop.txcols")) || ["code", "type", "drcr", "amount", "due", "value", "billed", "merchant", "actions"]; }
+  catch { return ["code", "type", "drcr", "amount", "due", "value", "billed", "merchant", "actions"]; }
+}
+
+const _renderTransactionsTab = renderTransactionsTab;
+renderTransactionsTab = async function renderTransactionsTabWB(panel, c) {
+  if ((state.txSubTab || "postings") !== "postings") return _renderTransactionsTab(panel, c);
+  const f = state.txFilters || (state.txFilters = {});
+  const query = new URLSearchParams({ limit: "300" });
+  if (f.q) query.set("q", f.q);
+  if (f.billed) query.set("billed", f.billed === "billed" ? "true" : "false");
+  if (f.from) query.set("from_date", f.from);
+  if (f.to) query.set("to_date", f.to);
+  const [ledgerData, authData, stlData] = await Promise.all([
+    api(`${CMS}/accounts/${c.account.account_id}/ledger?${query}`).catch(() => ({ items: [] })),
+    api(`${CMS}/accounts/${c.account.account_id}/authorisations?limit=100`).catch(() => ({ items: [] })),
+    api(`${CMS}/accounts/${c.account.account_id}/settlements?limit=100`).catch(() => ({ items: [] })),
+  ]);
+  state.authorisations = authData.items || [];
+  state.settlements = stlData.items || [];
+  let rows = ledgerData.items || [];
+  if (f.drcr) rows = rows.filter((e) => e.direction === f.drcr);
+  if (!state.showSystemBooks) rows = rows.filter((e) => e.due_amount_paise > 0 || ["PRINCIPAL", "CASH_PRINCIPAL", "REPAYMENT", "EMI_PRINCIPAL", "EMI_INTEREST", "FEE", "CHARGE", "SURPLUS"].some((p) => (e.ledger_code || "").startsWith(p)) || e.transaction_type === "REPAYMENT");
+  state.acctLedger = rows;
+  const stlByVoucher = new Map(state.settlements.map((s) => [s.voucher_id, s]));
+  const cols = txCols();
+  const on = (k) => cols.includes(k);
+  const chips = [["q", "Search"], ["billed", "Bill status"], ["drcr", "Dr/Cr"], ["from", "From"], ["to", "To"]]
+    .filter(([k]) => f[k]).map(([k, l]) => `<span class="chip">${l}: ${esc(k === "drcr" ? (f[k] === "D" ? "Debit" : "Credit") : f[k])}<button aria-label="Remove ${l} filter" data-tx-clear="${k}">×</button></span>`).join("");
+  const can = (feat, mod = "support") => canFeature(mod, feat);
+  const counts = { a: state.authorisations.length, s: state.settlements.length };
+  panel.innerHTML = `
+    <div class="ops-bar" style="margin-bottom:12px">
+      <div class="tabs" role="tablist" style="margin:0;border:0;padding:0">
+        <button class="tab is-active" role="tab" aria-selected="true" data-tx-subtab="postings">Postings (${rows.length})</button>
+        <button class="tab" role="tab" aria-selected="false" data-tx-subtab="authorisations">Authorisations (${counts.a})</button>
+        <button class="tab" role="tab" aria-selected="false" data-tx-subtab="settlements">Settlements (${counts.s})</button>
+      </div>
+    </div>
+    <div class="card">
+      <form data-form="x-txn-filter" class="toolbar">
+        <input class="grow" name="q" value="${esc(f.q || "")}" placeholder="Search merchant, narrative, code…" aria-label="Search postings" />
+        <select name="billed" aria-label="Bill status"><option value="">Billed &amp; unbilled</option><option value="billed" ${f.billed === "billed" ? "selected" : ""}>Billed</option><option value="unbilled" ${f.billed === "unbilled" ? "selected" : ""}>Unbilled</option></select>
+        <select name="drcr" aria-label="Debit or credit"><option value="">Dr &amp; Cr</option><option value="D" ${f.drcr === "D" ? "selected" : ""}>Debits</option><option value="C" ${f.drcr === "C" ? "selected" : ""}>Credits</option></select>
+        <input type="date" name="from" value="${esc(f.from || "")}" aria-label="From value date" />
+        <input type="date" name="to" value="${esc(f.to || "")}" aria-label="To value date" />
+        <button class="btn btn-sm" type="submit">Apply</button>
+        <label class="rbac-feat" style="font-size:12px"><input type="checkbox" id="tx-system" ${state.showSystemBooks ? "checked" : ""}/> System books</label>
+        <div style="position:relative"><button class="btn btn-secondary btn-sm" type="button" data-colpick-toggle="1" aria-expanded="false">Columns</button>
+          <div class="colpick" id="tx-colpick" hidden>${TX_COLUMNS.map(([k, l]) => `<label><input type="checkbox" data-txcol="${k}" ${on(k) ? "checked" : ""}/> ${l}</label>`).join("")}</div></div>
+        <button class="btn btn-secondary btn-sm" type="button" data-tx-export="1">Export CSV</button>
+      </form>
+      ${chips ? `<div class="chips" style="margin-bottom:8px">${chips}<button class="btn btn-quiet btn-sm" data-tx-clear="*">Clear all</button></div>` : ""}
+      <div class="table-wrap"><table class="data">
+        <thead><tr>${on("code") ? "<th>Code</th>" : ""}${on("type") ? "<th>Type</th>" : ""}${on("drcr") ? "<th>Dr/Cr</th>" : ""}${on("amount") ? `<th class="num">Amount</th>` : ""}
+          ${on("billing") ? `<th class="num">Billing amount</th>` : ""}${on("due") ? `<th class="num">Due</th>` : ""}${on("book") ? "<th>Book date</th>" : ""}${on("value") ? "<th>Value date</th>" : ""}
+          ${on("billed") ? "<th>Bill status</th>" : ""}${on("merchant") ? "<th>Merchant / narrative</th>" : ""}${on("actions") ? `<th class="num">Actions</th>` : ""}</tr></thead>
+        <tbody>${rows.map((e) => {
+          const purchase = e.direction === "D" && e.ledger_code === "PRINCIPAL";
+          const stl = stlByVoucher.get(e.voucher_id);
+          const acts = [];
+          if (purchase && stl?.authorisation_id && can("raise_chargeback")) acts.push(`<button class="btn btn-secondary" data-tx-act="dispute" data-entry="${esc(e.entry_id)}">Dispute</button>`);
+          if (purchase && !e.is_billed && e.due_amount_paise > 0 && can("emi_conversion")) acts.push(`<button class="btn btn-secondary" data-tx-act="emi" data-entry="${esc(e.entry_id)}">EMI</button>`);
+          if (purchase && stl && stl.settlement_type !== "REFUND" && can("create_settlement", "operations")) acts.push(`<button class="btn btn-secondary" data-tx-act="refund" data-stl="${esc(stl.settlement_id)}" data-max="${stl.amount_paise}">Refund</button>`);
+          return `<tr class="row-link" tabindex="0" data-drill-kind="transaction" data-drill-id="${esc(e.entry_id)}">
+            ${on("code") ? `<td class="mono strong">${esc(e.numeric_code || "—")}</td>` : ""}
+            ${on("type") ? `<td><div class="strong">${esc(e.numeric_code_label || humanize(e.transaction_type))}</div><div class="muted mono" style="font-size:11px">#${esc(String(e.number || "—"))}</div></td>` : ""}
+            ${on("drcr") ? `<td><span class="drcr ${esc(e.direction)}">${e.direction === "D" ? "Dr" : "Cr"}</span></td>` : ""}
+            ${on("amount") ? `<td class="num">${money(e.transaction_amount_paise)} <span class="muted" style="font-size:10.5px">${esc(e.transaction_currency || "INR")}</span></td>` : ""}
+            ${on("billing") ? `<td class="num">${money(e.billing_amount_paise)}</td>` : ""}
+            ${on("due") ? `<td class="num strong">${money(e.due_amount_paise)}</td>` : ""}
+            ${on("book") ? `<td class="muted">${shortDate(e.posted_at)}</td>` : ""}
+            ${on("value") ? `<td>${shortDate(e.value_date)}</td>` : ""}
+            ${on("billed") ? `<td>${e.is_billed ? badge("BILLED", "ok") : badge("UNBILLED", "warn")}</td>` : ""}
+            ${on("merchant") ? `<td>${esc(e.merchant_name || e.narrative || "—")}</td>` : ""}
+            ${on("actions") ? `<td><div class="row-actions" data-stop="1">${acts.join("")}</div></td>` : ""}</tr>`;
+        }).join("") || `<tr><td colspan="${cols.length}">${emptyCta({ icon: "list", title: "No postings match", text: "Clear filters or include system books to see every leg.", cta: chips ? `<button class="btn btn-secondary btn-sm" data-tx-clear="*">Clear filters</button>` : "" })}</td></tr>`}</tbody>
+      </table></div>
+    </div>`;
+};
+
+document.addEventListener("click", async (e) => {
+  const clr = e.target.closest("[data-tx-clear]");
+  if (clr) { if (clr.dataset.txClear === "*") state.txFilters = {}; else delete state.txFilters[clr.dataset.txClear]; renderAccountPanel(); return; }
+  const cp = e.target.closest("[data-colpick-toggle]");
+  if (cp) { const m = $("#tx-colpick"); m.hidden = !m.hidden; cp.setAttribute("aria-expanded", String(!m.hidden)); return; }
+  if (!e.target.closest("#tx-colpick")) { const m = $("#tx-colpick"); if (m && !m.hidden && !e.target.closest("[data-colpick-toggle]")) m.hidden = true; }
+  if (e.target.closest("[data-tx-export]")) {
+    const c = state.context;
+    downloadCsv(`postings-${c?.account?.number || "account"}.csv`,
+      ["number", "code", "type", "direction", "amount_inr", "due_inr", "value_date", "posted_at", "billed", "merchant_or_narrative", "ledger_code"],
+      (state.acctLedger || []).map((x) => [x.number, x.numeric_code, x.numeric_code_label || x.transaction_type, x.direction,
+        (x.transaction_amount_paise / 100).toFixed(2), (x.due_amount_paise / 100).toFixed(2), x.value_date, x.posted_at, x.is_billed ? "Y" : "N", x.merchant_name || x.narrative || "", x.ledger_code]));
+    return;
+  }
+  const act = e.target.closest("[data-tx-act]");
+  if (act) {
+    e.stopPropagation();
+    const k = act.dataset.txAct;
+    if (k === "dispute") openA360ActionModal("chargeback", { entryId: act.dataset.entry });
+    if (k === "emi") openA360ActionModal("emi-convert", { entryId: act.dataset.entry });
+    if (k === "refund") {
+      showHtmlModal("Refund a purchase", `<form data-form="x-tx-refund" class="form-grid">
+        <input type="hidden" name="settlement_id" value="${esc(act.dataset.stl)}" />
+        <p class="hint full">Merchant refund posts back against the purchase; any excess becomes surplus. Points earned are reversed pro rata.</p>
+        <div class="field"><label for="rf-a">Amount (INR)</label><input id="rf-a" name="amount" type="number" step="0.01" min="1" max="${(Number(act.dataset.max) / 100).toFixed(2)}" value="${(Number(act.dataset.max) / 100).toFixed(2)}" required /></div>
+        <div class="field"><label for="rf-r">Reason</label><input id="rf-r" name="reason" required value="Merchant refund" /></div>
+        <div class="full"><button class="btn" type="submit">Post refund</button></div></form>`);
+    }
+  }
+}, true);
+
+document.addEventListener("change", (e) => {
+  if (e.target.matches("[data-txcol]")) {
+    const cols = Array.from(document.querySelectorAll("[data-txcol]")).filter((x) => x.checked).map((x) => x.dataset.txcol);
+    try { localStorage.setItem("unstop.txcols", JSON.stringify(cols)); } catch { /* ignore */ }
+    renderAccountPanel().then(() => { const m = $("#tx-colpick"); if (m) m.hidden = false; });
+  }
+  if (e.target.id === "tx-system") { state.showSystemBooks = e.target.checked; renderAccountPanel(); }
+});
+
+/* ---------------- Account 360 landing: one click to open ---------------- */
+
+const _toggleExpandCustomer = toggleExpandCustomer;
+toggleExpandCustomer = async function toggleExpandCustomerWB(customerId) {
+  const entry = _dedupCustomers(state.directory || []).find((c) => c.customer_id === customerId);
+  if (entry && (entry.all_accounts || []).length === 1) {
+    const id = entry.all_accounts[0].account_id;
+    history.pushState(null, "", `#/support/${id}`);
+    $("#support-body").innerHTML = skeleton("table", 8);
+    return selectAccount(id);
+  }
+  return _toggleExpandCustomer(customerId);
+};
+document.addEventListener("click", (e) => {
+  const pick = e.target.closest("[data-pick-account]");
+  if (pick) history.pushState(null, "", `#/support/${pick.dataset.pickAccount}`);
+}, true);
+
+/* ---------------- Service requests ---------------- */
+
+const SR_QUICK = [["open", "All open"], ["mine", "Mine"], ["unassigned", "Unassigned"], ["breached", "SLA breached"], ["at_risk", "At risk"], ["escalated", "Escalated"], ["all", "Everything"]];
+
+loadRequests = async function loadRequestsWB() {
+  const body = $("#requests-body");
+  if (body && !state.requests?.length) body.innerHTML = skeleton("kpis") + skeleton("table", 8);
+  try {
+    const [queue, summary, teams] = await Promise.all([
+      api(`${CRM}/service-requests?limit=500`),
+      api(`${CRM}/service-requests/summary`),
+      state.teams ? Promise.resolve({ items: state.teams }) : api(`${CMS}/teams`).catch(() => ({ items: [] })),
+    ]);
+    state.requests = queue.items || [];
+    state.requestSummary = summary;
+    state.teams = teams.items || [];
+    state.teamNames = Object.fromEntries(state.teams.map((t) => [t.team_id, t.team_code]));
+    renderRequests(summary);
+  } catch (e) { if (body) body.innerHTML = errorCard(e, "requests"); }
+};
+
+function srMatchesQuick(r, quick) {
+  const open = !["RESOLVED", "REJECTED", "CANCELLED"].includes(r.status);
+  switch (quick) {
+    case "mine": return open && r.assigned_to === currentActor();
+    case "unassigned": return open && !r.assigned_to;
+    case "breached": return open && r.sla_state === "BREACHED";
+    case "at_risk": return open && r.sla_state === "AT_RISK";
+    case "escalated": return open && (r.escalation_level || 0) > 0;
+    case "all": return true;
+    default: return open;
+  }
+}
+
+renderRequestRows = function renderRequestRowsWB() {
+  const tbody = $("#sr-tbody");
+  if (!tbody) return;
+  const q = (state.srSearch || "").trim().toLowerCase();
+  const quick = state.srQuick || "open";
+  const catF = state.srCategoryFilter || "ALL";
+  const teamF = state.srTeamFilter || "ALL";
+  const rows = (state.requests || []).filter((r) => {
+    if (!srMatchesQuick(r, quick)) return false;
+    if (catF !== "ALL" && r.category !== catF) return false;
+    if (teamF !== "ALL" && r.assigned_team_id !== teamF) return false;
+    if (q) {
+      const hay = [r.number, r.service_request_id, r.account_number, r.type, shortRequestType(r.type), r.category, r.status, r.subject, r.description, r.created_by, r.assigned_to, r.resolution].join(" ").toLowerCase();
+      if (!q.split(/\s+/).every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  }).sort((a, b) => (a.sla_remaining_minutes ?? 1e9) - (b.sla_remaining_minutes ?? 1e9));
+  $("#sr-count").textContent = `${rows.length} of ${(state.requests || []).length}`;
+  const me = currentActor();
+  tbody.innerHTML = rows.map((r) => `
+    <tr class="row-link ${r.sla_state === "BREACHED" ? "row-overdue" : r.sla_state === "AT_RISK" ? "row-risk" : r.assigned_to === me ? "row-mine" : ""}" tabindex="0" data-request="${esc(r.service_request_id)}">
+      <td class="mono strong">#${esc(r.number || r.service_request_id)}</td>
+      <td class="mono">${r.account_number ? `#${esc(r.account_number)}` : "—"}</td>
+      <td><div class="strong">${esc(shortRequestType(r.type))}</div><div class="muted" style="font-size:11px">${esc(humanize(r.category))} · ${esc(r.workflow_type || "—")}</div></td>
+      <td>${esc(humanize(state.teamNames?.[r.assigned_team_id] || "—"))}<div class="muted" style="font-size:11px">${r.assigned_to ? esc(r.assigned_to) : "Unassigned"}</div></td>
+      <td>${badge(r.status)}</td>
+      <td>${badge(r.priority, r.priority === "URGENT" ? "bad" : r.priority === "HIGH" ? "warn" : "plain")}${r.escalation_level ? ` <span class="badge bad" title="Escalated ${r.escalation_level}×">▲${r.escalation_level}</span>` : ""}</td>
+      <td>${["RESOLVED", "REJECTED", "CANCELLED"].includes(r.status) ? `<span class="muted">${esc(humanize(r.sla_state || "—"))}</span>` : slaCell(r)}</td>
+      <td class="muted">${esc(ageWords(r.created_at))}</td></tr>`).join("")
+    || `<tr><td colspan="8">${emptyCta({ icon: "inbox", title: quick === "mine" ? "Nothing assigned to you" : "No requests match", text: quick === "mine" ? "Pick one up from the unassigned queue." : "Try another filter or search.", cta: quick === "mine" ? `<button class="btn btn-sm" data-sr-quick="unassigned">Show unassigned</button>` : "" })}</td></tr>`;
+};
+
+renderRequests = function renderRequestsWB(summary) {
+  const all = state.requests || [];
+  const cnt = (k) => all.filter((r) => srMatchesQuick(r, k)).length;
+  const quick = state.srQuick || "open";
+  $("#requests-body").innerHTML = `
+    <div class="kpis">
+      <button class="kpi" data-sr-quick="open"><span class="l">Open</span><span class="v">${summary.open ?? cnt("open")}</span><span class="n">${summary.by_status?.PENDING_APPROVAL || 0} waiting on approval</span></button>
+      <button class="kpi" data-sr-quick="mine"><span class="l">Assigned to me</span><span class="v">${summary.assigned_to_me ?? cnt("mine")}</span><span class="n">${currentActor()}</span></button>
+      <button class="kpi ${summary.sla_breached ? "bad" : "ok"}" data-sr-quick="breached"><span class="l">SLA breached</span><span class="v">${summary.sla_breached}</span><span class="n">${summary.sla_at_risk || 0} at risk</span></button>
+      <button class="kpi ${summary.unassigned ? "warn" : ""}" data-sr-quick="unassigned"><span class="l">Unassigned</span><span class="v">${summary.unassigned ?? cnt("unassigned")}</span><span class="n">Needs an owner</span></button>
+      <button class="kpi" data-sr-quick="escalated"><span class="l">Escalated</span><span class="v">${summary.escalated ?? cnt("escalated")}</span><span class="n">Bumped up the ladder</span></button>
+    </div>
+    <div class="card" style="padding:0">
+      <div class="toolbar" style="padding:12px 14px 0">
+        <div class="tabs" role="tablist" style="margin:0;border:0;padding:0">${SR_QUICK.map(([k, l]) => `<button class="tab ${quick === k ? "is-active" : ""}" role="tab" aria-selected="${quick === k}" data-sr-quick="${k}">${l} <span class="muted">${cnt(k)}</span></button>`).join("")}</div>
+      </div>
+      <div class="toolbar" style="padding:8px 14px 0">
+        <input id="sr-search" class="grow" type="search" value="${esc(state.srSearch || "")}" placeholder="Search #, account, type, owner, remarks…" aria-label="Search requests" autocomplete="off" />
+        <select id="sr-filter-cat" aria-label="Category"><option value="ALL">All categories</option>${["QUERY", "REQUEST", "COMPLAINT"].map((c) => `<option value="${c}" ${state.srCategoryFilter === c ? "selected" : ""}>${humanize(c)}</option>`).join("")}</select>
+        <select id="sr-filter-team" aria-label="Team"><option value="ALL">All teams</option>${(state.teams || []).map((t) => `<option value="${esc(t.team_id)}" ${state.srTeamFilter === t.team_id ? "selected" : ""}>${esc(t.team_name || humanize(t.team_code))}</option>`).join("")}</select>
+        ${canFeature("requests", "raise_request") ? `<button class="btn btn-sm" type="button" data-action="new-request">+ Raise request</button>` : ""}
+      </div>
+      <div class="table-wrap" style="margin-top:8px"><table class="data">
+        <thead><tr><th>Request</th><th>Account</th><th>Type</th><th>Team / owner</th><th>Status</th><th>Priority</th><th>SLA</th><th>Age</th></tr></thead>
+        <tbody id="sr-tbody"></tbody></table></div>
+      <div class="muted mono" id="sr-count" style="padding:8px 14px;font-size:11.5px"></div>
+    </div>`;
+  renderRequestRows();
+};
+
+document.addEventListener("click", (e) => {
+  const q = e.target.closest("[data-sr-quick]");
+  if (q) { state.srQuick = q.dataset.srQuick; if (state.view === "requests") renderRequests(state.requestSummary); }
+});
+document.addEventListener("change", (e) => {
+  if (e.target.id === "sr-filter-team") { state.srTeamFilter = e.target.value; renderRequestRows(); }
+});
+
+const _openRequest = openRequest;
+openRequest = async function openRequestWB(requestId) {
+  await _openRequest(requestId);
+  const data = await api(`${CRM}/service-requests/${requestId}`).catch(() => null);
+  if (!data) return;
+  const r = data.request;
+  const terminal = ["RESOLVED", "REJECTED", "CANCELLED"].includes(r.status);
+  const bar = $("#requests-body .ops-bar");
+  if (!bar) return;
+  const users = Array.from($("#operator-select").options).map((o) => o.value);
+  const canAssign = canFeature("requests", "assign_request");
+  const canEsc = canFeature("requests", "escalate_request");
+  const card = document.createElement("div");
+  card.className = "card";
+  card.style.marginBottom = "16px";
+  card.innerHTML = `
+    <div class="card-head"><div><h2>Ownership &amp; SLA</h2>
+      <p class="hint">${terminal ? `Closed ${shortDateTime(r.resolved_at)} by ${esc(r.resolved_by || "—")}` : "Who owns this request and how long they have left."}</p></div>
+      <div style="text-align:right">${slaCell(r)}<div class="muted" style="font-size:11.5px">Due ${shortDateTime(r.sla_due_at)}${r.escalation_level ? ` · escalated ${r.escalation_level}×` : ""}</div></div></div>
+    ${terminal ? "" : `<div class="form-grid">
+      ${canAssign ? `<form data-form="x-sr-assign" class="form-grid full" style="grid-template-columns:1fr 1fr auto;align-items:end" data-request-id="${esc(r.service_request_id)}">
+        <div class="field"><label for="sra-t">Team</label><select id="sra-t" name="team_id"><option value="">—</option>${(state.teams || []).map((t) => `<option value="${esc(t.team_id)}" ${t.team_id === r.assigned_team_id ? "selected" : ""}>${esc(t.team_name || t.team_code)}</option>`).join("")}</select></div>
+        <div class="field"><label for="sra-u">Owner</label><select id="sra-u" name="assigned_to"><option value="">Unassigned</option>${users.map((u) => `<option ${u === r.assigned_to ? "selected" : ""}>${esc(u)}</option>`).join("")}</select></div>
+        <div class="btn-row"><button class="btn btn-sm" type="submit">Save</button>
+          ${r.assigned_to !== currentActor() ? `<button class="btn btn-secondary btn-sm" type="button" data-sr-take="${esc(r.service_request_id)}">Assign to me</button>` : ""}</div>
+      </form>` : ""}
+      ${canEsc ? `<form data-form="x-sr-escalate" class="form-grid full" style="grid-template-columns:1fr auto;align-items:end" data-request-id="${esc(r.service_request_id)}">
+        <div class="field"><label for="sre-r">Escalation reason</label><input id="sre-r" name="reason" required placeholder="Customer chasing; SLA at risk" /></div>
+        <button class="btn btn-danger btn-sm" type="submit">Escalate</button></form>` : ""}
+    </div>`}`;
+  bar.insertAdjacentElement("afterend", card);
+};
+
+document.addEventListener("click", async (e) => {
+  const take = e.target.closest("[data-sr-take]");
+  if (!take) return;
+  try {
+    await api(`${CRM}/service-requests/${take.dataset.srTake}/assign`, { method: "POST", body: { assigned_to: currentActor() } });
+    toast("Assigned to you.", "ok");
+    await loadRequests(); openRequest(take.dataset.srTake);
+  } catch (err) { toast(`${err.code}: ${err.message}`, "error"); }
+});
+
+/* ---------------- Approvals & back office ---------------- */
+
+renderOpsPendingRows = function renderOpsPendingRowsWB() {
+  const tbody = $("#ops-sr-tbody");
+  if (!tbody) return;
+  const me = currentActor();
+  const scope = state.opsScope || "all";
+  const age = Number(state.opsAge || 0);
+  const q = (state.opsSearch || "").trim().toLowerCase();
+  const all = state.opsPending || [];
+  const rows = all.filter((r) => {
+    if (scope === "mine" && r.created_by === me) return false;
+    if (scope === "raised" && r.created_by !== me) return false;
+    if (state.opsTypeFilter && state.opsTypeFilter !== "ALL" && r.type !== state.opsTypeFilter) return false;
+    if (age && (Date.now() - new Date(r.created_at).getTime()) / 36e5 < age) return false;
+    if (q && ![r.number, r.account_number, r.type, shortRequestType(r.type), r.created_by, JSON.stringify(r.parameters || {})].join(" ").toLowerCase().includes(q)) return false;
+    return true;
+  });
+  state.opsVisible = rows;
+  state.opsSelected = new Set([...(state.opsSelected || [])].filter((id) => rows.some((r) => r.service_request_id === id)));
+  $("#ops-sr-count").textContent = `${rows.length} of ${all.length} waiting`;
+  const canApprove = canFeature("operations", "approve_nstp");
+  const canBulk = canFeature("operations", "bulk_approve");
+  tbody.innerHTML = rows.map((r) => {
+    const own = r.created_by === me;
+    return `<tr class="row-link ${r.sla_state === "BREACHED" ? "row-overdue" : r.sla_state === "AT_RISK" ? "row-risk" : ""}" tabindex="0" data-ops-sr-open="${esc(r.service_request_id)}">
+      <td data-stop="1">${canBulk && !own ? `<input type="checkbox" aria-label="Select request ${esc(r.number)}" data-ops-sel="${esc(r.service_request_id)}" ${state.opsSelected.has(r.service_request_id) ? "checked" : ""}/>` : ""}</td>
+      <td class="mono strong">#${esc(r.number || r.service_request_id)}</td>
+      <td class="mono">${r.account_number ? `#${esc(r.account_number)}` : "—"}</td>
+      <td><div class="strong">${esc(shortRequestType(r.type))}</div><div class="muted" style="font-size:11px">${esc(r.subject || "")}</div></td>
+      <td>${esc(r.created_by)}${own ? ` <span class="badge plain" title="Maker cannot approve their own request">you</span>` : ""}</td>
+      <td class="muted">${esc(ageWords(r.created_at))}</td>
+      <td>${slaCell(r)}</td>
+      <td data-stop="1">${canApprove && !own ? `<div class="btn-row">
+        <button class="btn btn-sm" data-ops-approve="${esc(r.service_request_id)}">Review &amp; approve</button>
+        <button class="btn btn-secondary btn-sm" data-ops-reject="${esc(r.service_request_id)}">Reject</button></div>`
+        : `<span class="muted" style="font-size:12px">${own ? "Needs another checker" : "Read only"}</span>`}</td></tr>`;
+  }).join("") || `<tr><td colspan="8">${emptyCta({ icon: "check", title: scope === "mine" ? "Nothing waiting on you" : "No requests waiting", text: "NSTP requests raised by other operators land here for a second pair of eyes." })}</td></tr>`;
+  paintBulkBar();
+};
+
+function paintBulkBar() {
+  const host = $("#ops-bulkbar");
+  if (!host) return;
+  const n = state.opsSelected?.size || 0;
+  host.hidden = !n;
+  host.innerHTML = `<strong>${n} selected</strong><span class="grow"></span>
+    <button class="btn btn-sm" data-ops-bulk="RESOLVED">Approve ${n}</button>
+    <button class="btn btn-secondary btn-sm" data-ops-bulk="REJECTED">Reject ${n}</button>
+    <button class="btn btn-quiet btn-sm" data-ops-bulk="clear">Clear</button>`;
+}
+
+const _renderOperations = renderOperations;
+renderOperations = async function renderOperationsWB() {
+  if (state.view !== "operations") return; // avoid background reloads when an account opens
+  const host = $("#ops-body");
+  if (host && !state.opsPending) host.innerHTML = skeleton("kpis") + skeleton("table", 6);
+  await _renderOperations();
+  const table = $("#ops-sr-tbody")?.closest("table");
+  if (!table) return;
+  const canBulk = canFeature("operations", "bulk_approve");
+  table.querySelector("thead").innerHTML = `<tr><th style="width:28px">${canBulk ? `<input type="checkbox" aria-label="Select all" data-ops-selall="1"/>` : ""}</th>
+    <th>Request</th><th>Account</th><th>Type</th><th>Raised by</th><th>Waiting</th><th>SLA</th><th>Decision</th></tr>`;
+  const bar = $("#ops-sr-search")?.closest(".filter-bar");
+  if (bar) {
+    bar.querySelector("#ops-filter-cat")?.remove();
+    bar.querySelector("#ops-filter-actor")?.remove();
+    bar.insertAdjacentHTML("afterbegin", `<div class="tabs" style="margin:0;border:0;padding:0">${[["all", "All waiting"], ["mine", "Waiting on me"], ["raised", "Raised by me"]].map(([k, l]) =>
+      `<button class="tab ${(state.opsScope || "all") === k ? "is-active" : ""}" data-ops-scope="${k}">${l}</button>`).join("")}</div>`);
+    bar.insertAdjacentHTML("beforeend", `<select id="ops-age" class="filter-select" aria-label="Waiting for">${[[0, "Any age"], [4, "Waiting 4h+"], [24, "Waiting 24h+"], [48, "Waiting 48h+"]].map(([v, l]) => `<option value="${v}" ${Number(state.opsAge || 0) === v ? "selected" : ""}>${l}</option>`).join("")}</select>`);
+    bar.insertAdjacentHTML("afterend", `<div class="bulkbar" id="ops-bulkbar" hidden></div>`);
+  }
+  // chargebacks now live in the Disputes module
+  const cbCard = Array.from(document.querySelectorAll("#ops-body .card")).find((c) => /Open Chargebacks/.test(c.querySelector("h2")?.textContent || ""));
+  if (cbCard) {
+    cbCard.innerHTML = `<div class="card-head"><div><h2>Chargebacks</h2><p class="hint">Disputes are worked in their own module, with stage tracking and a timeline.</p></div>
+      <button class="btn btn-secondary btn-sm" data-go="disputes">Open Disputes</button></div>`;
+  }
+  renderOpsPendingRows();
+};
+
+document.addEventListener("click", async (e) => {
+  const sc = e.target.closest("[data-ops-scope]");
+  if (sc) { state.opsScope = sc.dataset.opsScope; document.querySelectorAll("[data-ops-scope]").forEach((b) => b.classList.toggle("is-active", b === sc)); renderOpsPendingRows(); return; }
+  const sel = e.target.closest("[data-ops-sel]");
+  if (sel) { state.opsSelected = state.opsSelected || new Set(); if (sel.checked) state.opsSelected.add(sel.dataset.opsSel); else state.opsSelected.delete(sel.dataset.opsSel); paintBulkBar(); return; }
+  const all = e.target.closest("[data-ops-selall]");
+  if (all) {
+    const me = currentActor();
+    state.opsSelected = new Set(all.checked ? (state.opsVisible || []).filter((r) => r.created_by !== me).map((r) => r.service_request_id) : []);
+    renderOpsPendingRows();
+    return;
+  }
+  const bulk = e.target.closest("[data-ops-bulk]");
+  if (!bulk) return;
+  if (bulk.dataset.opsBulk === "clear") { state.opsSelected = new Set(); renderOpsPendingRows(); return; }
+  const ids = [...(state.opsSelected || [])];
+  const approve = bulk.dataset.opsBulk === "RESOLVED";
+  const previews = approve ? await Promise.all(ids.map((id) => api(`${CRM}/service-requests/${id}/preview`).catch(() => null))) : [];
+  const detail = approve ? `<div class="effect-box">${previews.map((p, i) => `<div class="list-row"><span class="k">#${esc((state.opsPending.find((r) => r.service_request_id === ids[i]) || {}).number || "")}</span><span class="v">${esc(p?.summary || "—")}</span></div>`).join("")}
+    ${previews.some((p) => p?.irreversible) ? `<div class="warnline" style="color:var(--red)">Some of these cannot be reversed.</div>` : ""}</div>` : "";
+  const { confirmed, remarks } = await confirmDialog({
+    title: approve ? `Approve ${ids.length} requests` : `Reject ${ids.length} requests`,
+    message: approve ? "Each request is executed on its own; a failure does not stop the others." : "The makers will see your remarks.",
+    detailHtml: detail, confirmLabel: approve ? `Approve ${ids.length}` : `Reject ${ids.length}`, danger: !approve,
+    requireRemarks: true, defaultRemarks: approve ? "Bulk approved after review" : "Rejected in bulk review",
+  });
+  if (!confirmed) return;
+  try {
+    const out = await api(`${CRM}/service-requests/bulk-resolve`, { method: "POST", body: { service_request_ids: ids, status: bulk.dataset.opsBulk, resolution: remarks } });
+    const failed = (out.results || []).filter((r) => !r.ok);
+    toast(`${out.succeeded} done${out.failed ? `, ${out.failed} failed` : ""}.`, out.failed ? "error" : "ok");
+    if (failed.length) showHtmlModal("Some requests failed", `<div class="effect-box">${failed.map((f) => `<div class="list-row"><span class="k mono">${esc(f.service_request_id)}</span><span class="v">${esc(f.error?.message || f.error || "")}</span></div>`).join("")}</div>`);
+    state.opsSelected = new Set();
+    renderOperations();
+  } catch (err) { toast(`${err.code}: ${err.message}`, "error"); }
+});
+document.addEventListener("change", (e) => {
+  if (e.target.id === "ops-age") { state.opsAge = e.target.value; renderOpsPendingRows(); }
+});
+
+/* ---------------- Policies: form view, versions, diff, maker-checker ---------------- */
+
+function flatRules(obj, prefix = "") {
+  const out = [];
+  for (const [k, v] of Object.entries(obj || {})) {
+    const key = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === "object" && !Array.isArray(v) && Object.values(v).every((x) => typeof x !== "object" || x === null)) {
+      for (const [k2, v2] of Object.entries(v)) out.push([`${key}.${k2}`, v2]);
+    } else out.push([key, v]);
+  }
+  return out;
+}
+
+function ruleInput(key, v) {
+  const id = `pr-${key.replace(/[^a-z0-9]/gi, "-")}`;
+  const label = `<label for="${id}">${esc(humanize(key.split(".").pop().replace(/_paise$|_bp$/, "")))}${/_paise$/.test(key) ? " (paise)" : /_bp$/.test(key) ? " (basis points)" : ""}</label>`;
+  const hint = `<div class="muted" style="font-size:11px">${esc(describePolicyParam(key.split(".").pop()))} <span class="mono">${esc(key)}</span></div>`;
+  if (typeof v === "boolean") return `<div class="field"><label class="rbac-feat"><input type="checkbox" id="${id}" data-rule="${esc(key)}" data-kind="bool" ${v ? "checked" : ""}/> ${esc(humanize(key.split(".").pop()))}</label>${hint}</div>`;
+  if (typeof v === "number") return `<div class="field">${label}<input id="${id}" type="number" step="any" data-rule="${esc(key)}" data-kind="num" value="${v}" />${hint}</div>`;
+  if (Array.isArray(v) && v.every((x) => typeof x !== "object")) return `<div class="field">${label}<input id="${id}" data-rule="${esc(key)}" data-kind="list" value="${esc(v.join(", "))}" />${hint}</div>`;
+  if (v !== null && typeof v === "object") return `<div class="field full">${label}<textarea id="${id}" rows="4" data-rule="${esc(key)}" data-kind="json">${esc(JSON.stringify(v, null, 2))}</textarea>${hint}</div>`;
+  return `<div class="field">${label}<input id="${id}" data-rule="${esc(key)}" data-kind="str" value="${esc(v ?? "")}" />${hint}</div>`;
+}
+
+function collectRules(form) {
+  const out = {};
+  for (const el of form.querySelectorAll("[data-rule]")) {
+    const path = el.dataset.rule.split(".");
+    let val;
+    switch (el.dataset.kind) {
+      case "bool": val = el.checked; break;
+      case "num": val = el.value === "" ? null : Number(el.value); break;
+      case "list": val = el.value.split(",").map((x) => x.trim()).filter(Boolean).map((x) => (/^-?\d+(\.\d+)?$/.test(x) ? Number(x) : x)); break;
+      case "json": val = JSON.parse(el.value || "null"); break;
+      default: val = el.value;
+    }
+    let node = out;
+    path.slice(0, -1).forEach((p) => { node = node[p] = node[p] || {}; });
+    node[path[path.length - 1]] = val;
+  }
+  return out;
+}
+
+const _renderPolicies = renderPolicies;
+renderPolicies = async function renderPoliciesWB() {
+  await _renderPolicies();
+  const body = $("#policies-body");
+  if (!state.selectedPolicyId) {
+    const formCard = body.querySelector("form[data-form='policy-create']")?.closest(".card");
+    if (formCard) {
+      formCard.outerHTML = `<details class="unstop-expand" style="margin-top:16px"><summary>Advanced: attach a policy from raw JSON</summary>
+        <div class="expand-body">${formCard.innerHTML}</div></details>`;
+    }
+    return;
+  }
+  const pol = (state.policies || []).find((p) => p.policy_id === state.selectedPolicyId);
+  if (!pol) return;
+  const versions = await api(`${CMS}/programs/${encodeURIComponent(pol.program_id || state.policyProgram)}/policies/${encodeURIComponent(pol.policy_code)}/versions`).catch(() => ({ items: [] }));
+  const items = versions.items || [];
+  const active = items.find((v) => v.status === "ACTIVE");
+  const me = currentActor();
+  // maker-checker on the action bar
+  const bar = body.querySelector(".ops-bar .btn-row");
+  if (bar && pol.status === "DRAFT") {
+    const own = pol.created_by === me;
+    bar.querySelectorAll("[data-activate-policy]").forEach((b) => {
+      if (own || !canFeature("policies", "activate_policy")) { b.disabled = true; b.title = own ? "You drafted this version; another approver must activate it" : "You cannot activate policies"; }
+      b.textContent = "Approve & activate";
+    });
+    if (canFeature("policies", "activate_policy") && !own) bar.insertAdjacentHTML("beforeend", `<button class="btn btn-danger btn-sm" data-reject-policy="${esc(pol.policy_id)}">Reject</button>`);
+    if (own) bar.insertAdjacentHTML("afterbegin", `<span class="muted" style="font-size:12px">Waiting for another approver</span>`);
+  }
+  // replace the rule cards with a labelled form view
+  const rulesCard = Array.from(body.querySelectorAll(".card")).find((c) => /Policy Parameters/.test(c.querySelector("h2")?.textContent || ""));
+  const canDraft = canFeature("policies", "create_policy");
+  if (rulesCard) {
+    rulesCard.innerHTML = `<div class="card-head"><div><h2>Rules</h2><p class="hint">${canDraft ? "Edit any value and save as a new draft version. The current version stays untouched until the draft is approved." : "Read only for your role."}</p></div></div>
+      <form data-form="x-policy-draft" class="form-grid" data-policy-id="${esc(pol.policy_id)}">
+        ${flatRules(pol.rules).map(([k, v]) => ruleInput(k, v)).join("")}
+        ${canDraft ? `<div class="field"><label for="pd-eff">Effective from</label><input id="pd-eff" name="effective_from" type="date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
+        <div class="field full"><label for="pd-desc">What changed and why</label><input id="pd-desc" name="description" required placeholder="e.g. Raise earn rate for festive season" /></div>
+        <div class="full"><button class="btn" type="submit">Save as draft v${(items[0]?.version || pol.version) + 1}</button></div>` : ""}
+      </form>`;
+    if (!canDraft) rulesCard.querySelectorAll("[data-rule]").forEach((x) => { x.disabled = true; });
+  }
+  // versions and diff
+  const against = state.policyDiffAgainst && items.some((v) => v.policy_id === state.policyDiffAgainst) ? state.policyDiffAgainst
+    : (pol.status === "ACTIVE" ? items.find((v) => v.version < pol.version)?.policy_id : active?.policy_id);
+  let diffHtml = `<p class="hint">Only one version exists.</p>`;
+  if (against && against !== pol.policy_id) {
+    const diff = await api(`${CMS}/policies/${pol.policy_id}/diff?against=${against}`).catch(() => null);
+    const changes = diff?.changes || [];
+    diffHtml = changes.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Rule</th><th>Change</th><th>v${esc(diff.base?.version ?? "")}</th><th>v${esc(diff.policy?.version ?? pol.version)}</th></tr></thead>
+      <tbody>${changes.map((c) => `<tr><td class="mono">${esc(c.path)}</td><td class="diff-${esc(c.change)} strong">${esc(humanize(c.change))}</td>
+        <td class="mono">${esc(c.before === undefined ? "—" : JSON.stringify(c.before))}</td><td class="mono strong">${esc(c.after === undefined ? "—" : JSON.stringify(c.after))}</td></tr>`).join("")}</tbody></table></div>`
+      : `<p class="hint">No rule differences.</p>`;
+  }
+  body.insertAdjacentHTML("beforeend", `<div class="card" style="margin-top:16px">
+    <div class="card-head"><div><h2>Versions</h2><p class="hint">Pick a version to compare with v${pol.version}.</p></div></div>
+    <div class="table-wrap"><table class="data"><thead><tr><th>Version</th><th>Status</th><th>Effective</th><th>Drafted by</th><th>Approved by</th><th>Compare</th></tr></thead>
+      <tbody>${items.map((v) => `<tr class="${v.policy_id === pol.policy_id ? "row-mine" : ""}"><td class="mono strong">v${v.version}</td><td>${badge(v.status, v.status === "ACTIVE" ? "ok" : v.status === "DRAFT" ? "warn" : "plain")}</td>
+        <td>${shortDate(v.effective_from)}</td><td class="mono">${esc(v.created_by || "—")}</td><td class="mono">${esc(v.approved_by || "—")}</td>
+        <td>${v.policy_id === pol.policy_id ? `<span class="muted">This version</span>` : `<button class="btn btn-secondary btn-sm ${v.policy_id === against ? "is-active" : ""}" data-policy-diff="${esc(v.policy_id)}">${v.policy_id === against ? "Comparing" : "Compare"}</button>
+          <button class="btn btn-quiet btn-sm" data-policy-open="${esc(v.policy_id)}">Open</button>`}</td></tr>`).join("")}</tbody></table></div>
+    <h3 style="margin:14px 0 6px">Changes</h3>${diffHtml}</div>`);
+};
+
+document.addEventListener("click", async (e) => {
+  const d = e.target.closest("[data-policy-diff]");
+  if (d) { state.policyDiffAgainst = d.dataset.policyDiff; renderPolicies(); return; }
+  const rj = e.target.closest("[data-reject-policy]");
+  if (rj) {
+    const { confirmed, remarks } = await confirmDialog({ title: "Reject draft policy", message: "The draft is kept for the record but can never be activated.", confirmLabel: "Reject draft", danger: true, requireRemarks: true, defaultRemarks: "Values not justified" });
+    if (!confirmed) return;
+    try { await api(`${CMS}/policies/${rj.dataset.rejectPolicy}/reject`, { method: "POST", body: { note: remarks } }); toast("Draft rejected.", "ok"); renderPolicies(); }
+    catch (err) { toast(`${err.code}: ${err.message}`, "error"); }
+  }
+});
+
+/* ---------------- Programs: metrics ---------------- */
+
+const _renderPrograms = renderPrograms;
+renderPrograms = async function renderProgramsWB() {
+  await _renderPrograms();
+  const body = $("#programs-body");
+  if (!body) return;
+  const data = await api(state.selectedProgramId ? `${CMS}/programs/${state.selectedProgramId}/metrics` : `${CMS}/program-metrics`).catch(() => null);
+  const items = data?.items || (data ? [data] : []);
+  if (!items.length) return;
+  const pct = (bp) => `${(bp / 100).toFixed(1)}%`;
+  body.insertAdjacentHTML("afterbegin", `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:16px">
+    ${items.map((m) => `<div class="card">
+      <div class="card-head"><div><h2>${esc(m.program_name)}</h2><div class="muted mono" style="font-size:11.5px">${esc(m.program_code)} · ${m.active_accounts} of ${m.accounts} accounts active</div></div>
+        ${badge(m.delinquency_rate_bp > 1000 ? "WATCH" : "HEALTHY", m.delinquency_rate_bp > 1000 ? "warn" : "ok")}</div>
+      <div class="grid grid-2" style="gap:10px">
+        <div class="stat"><div class="stat-label">Book</div><div class="stat-value" style="font-size:18px">${money(m.book_paise)}</div><div class="stat-note">${m.open_service_requests} open requests</div></div>
+        <div class="stat"><div class="stat-label">Utilisation</div><div class="stat-value" style="font-size:18px">${pct(m.utilisation_bp)}</div>
+          <div class="usage-bar" style="margin-top:6px"><span class="used" style="width:${Math.min(100, m.utilisation_bp / 100)}%"></span></div></div>
+        <div class="stat"><div class="stat-label">Delinquent</div><div class="stat-value" style="font-size:18px;${m.delinquent_accounts ? "color:var(--red)" : ""}">${m.delinquent_accounts} <span class="muted" style="font-size:12px">(${pct(m.delinquency_rate_bp)})</span></div>
+          <div class="stat-note">${Object.entries(m.delinquency_mix || {}).filter(([k]) => k !== "CURRENT").map(([k, v]) => `${humanize(k)}: ${v.accounts}`).join(" · ") || "No overdue accounts"}</div></div>
+        <div class="stat"><div class="stat-label">Net fee income</div><div class="stat-value" style="font-size:18px">${money(m.net_fee_income_paise)}</div>
+          <div class="stat-note">Fees ${money(m.fee_income_paise)} · Charges ${money(m.charge_income_paise)} · Waived ${money(m.waived_paise)}</div></div>
+      </div></div>`).join("")}</div>`);
+};
+
+/* ---------------- Voice: filters, trends, transcripts ---------------- */
+
+renderCalls = async function renderCallsWB(agentId = null) {
+  const body = $("#calls-body");
+  if (!body) return;
+  body.innerHTML = skeleton("table", 6);
+  const q = new URLSearchParams();
+  if (agentId) q.set("agent_id", agentId);
+  if (state.callEscalated) q.set("escalated", "true");
+  if (state.callDirection) q.set("direction", state.callDirection);
+  const [data, trends] = await Promise.all([
+    api(`${CMS}/unhold/sessions?${q}`).catch(() => ({ items: [] })),
+    api(`${CMS}/unhold/trends?days=14`).catch(() => null),
+  ]);
+  state.calls = data.items || [];
+  const s = trends?.series || [];
+  body.innerHTML = `
+    ${trends ? `<div class="kpis">
+      <div class="kpi"><span class="l">Sessions · 14 days</span><span class="v">${s.reduce((a, x) => a + x.sessions, 0)}</span><span class="n">per day</span>${sparkline(s.map((x) => x.sessions))}</div>
+      <div class="kpi ok"><span class="l">Containment</span><span class="v">${(trends.containment_bp / 100).toFixed(1)}%</span><span class="n">Resolved without a human</span>${sparkline(s.map((x) => x.contained))}</div>
+      <button class="kpi ${state.callEscalated ? "warn" : ""}" data-call-esc="1"><span class="l">Escalated</span><span class="v">${s.reduce((a, x) => a + x.escalated, 0)}</span><span class="n">${state.callEscalated ? "Filtered — click to clear" : "Click to filter"}</span>${sparkline(s.map((x) => x.escalated))}</button>
+      <div class="kpi"><span class="l">Actions taken</span><span class="v">${s.reduce((a, x) => a + x.actions, 0)}</span><span class="n">Queries, requests, waivers</span>${sparkline(s.map((x) => x.actions))}</div>
+    </div>` : ""}
+    <div class="card" style="padding:0">
+      <div class="toolbar" style="padding:12px 14px 0">
+        <div class="tabs" style="margin:0;border:0;padding:0">${[["", "All"], ["INBOUND", "Inbound"], ["OUTBOUND", "Outbound"]].map(([k, l]) => `<button class="tab ${(state.callDirection || "") === k ? "is-active" : ""}" data-call-dir="${k}">${l}</button>`).join("")}</div>
+        <label class="rbac-feat" style="font-size:12.5px"><input type="checkbox" data-call-esc="1" ${state.callEscalated ? "checked" : ""}/> Escalated only</label>
+        <span class="grow"></span><span class="muted mono">${state.calls.length} sessions${agentId ? " · one agent" : ""}</span>
+      </div>
+      <div class="table-wrap" style="margin-top:8px"><table class="data">
+        <thead><tr><th>Started</th><th>Agent</th><th>Direction</th><th>Intent</th><th>Outcome</th><th>Sentiment</th><th class="num">Duration</th></tr></thead>
+        <tbody>${state.calls.map((c) => `<tr class="row-link ${c.escalated ? "row-risk" : ""}" tabindex="0" data-call-id="${esc(c.session_id)}">
+          <td class="muted">${shortDateTime(c.started_at)}</td><td>${esc(c.agent_name || c.agent_id)}</td><td>${esc(humanize(c.direction || "INBOUND"))}</td>
+          <td>${esc(humanize(c.intent || "—"))}</td><td>${badge(c.outcome || c.status, c.escalated ? "warn" : c.status === "ABANDONED" ? "bad" : "ok")}</td>
+          <td>${esc(humanize(c.sentiment || "—"))}</td><td class="num">${Math.floor(c.duration_seconds / 60)}m ${c.duration_seconds % 60}s</td></tr>`).join("")
+          || `<tr><td colspan="7">${emptyCta({ icon: "wave", title: "No sessions match", text: "Clear the filters to see every call." })}</td></tr>`}</tbody>
+      </table></div>
+    </div>
+    <div id="call-detail" style="margin-top:16px"></div>`;
+};
+
+document.addEventListener("click", (e) => {
+  const esc_ = e.target.closest("[data-call-esc]");
+  if (esc_) { state.callEscalated = !state.callEscalated; renderCalls(); return; }
+  const dir = e.target.closest("[data-call-dir]");
+  if (dir) { state.callDirection = dir.dataset.callDir; renderCalls(); return; }
+  const op = e.target.closest("[data-op-read]");
+  if (op) {
+    api(`${CMS}/operations/${op.dataset.opRead}`).then((o) => showModal(`Operation ${op.dataset.opRead}`, o)).catch((err) => toast(err.message, "error"));
+  }
+});
+
+showCallDetail = async function showCallDetailWB(sessionId) {
+  const box = document.getElementById("call-detail");
+  if (!box) return;
+  box.innerHTML = skeleton("table", 6);
+  const data = await api(`${CMS}/unhold/sessions/${sessionId}`);
+  const s = data.session;
+  box.innerHTML = `<div class="card">
+    <div class="card-head"><div><h2>${esc(humanize(s.intent || "Call"))} · ${esc(data.agent?.name || "")}</h2>
+      <p class="hint">${esc(s.summary || "")}</p></div>
+      <div class="btn-row">${badge(s.outcome || s.status, s.escalated ? "warn" : "ok")}
+        ${s.account_id ? `<button class="btn btn-secondary btn-sm" data-open-acct="${esc(s.account_id)}">Open account</button>` : ""}</div></div>
+    <div class="two-col">
+      <div><h3 style="margin:0 0 8px">Transcript</h3>
+        ${(data.transcript || []).length ? `<div class="transcript">${data.transcript.map((t) => `<div class="bubble ${esc(t.speaker)}"><div class="who">${esc(t.speaker === "AGENT" ? data.agent?.name || "Agent" : data.customer?.name || "Customer")} · ${new Date(t.spoken_at).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</div>${esc(t.text)}</div>`).join("")}</div>`
+          : `<p class="hint">No transcript recorded.</p>`}</div>
+      <div><h3 style="margin:0 0 8px">What the agent did</h3>
+        <div class="timeline">${(data.actions || []).map((a) => `<div class="tl-item ${a.action_type === "ESCALATION" ? "warn" : a.operation_id ? "ok" : ""}">
+          <div class="tl-title">${esc(humanize(a.action_type))}${a.amount_paise ? ` · ${money(a.amount_paise)}` : ""}</div>
+          <div>${esc(a.description || "")}</div>
+          <div class="tl-meta">${shortDateTime(a.acted_at)} · ${a.operation_id ? `<a href="#" data-op-read="${esc(a.operation_id)}" class="mono">${esc(a.operation_id.slice(0, 14))}…</a>` : "no core operation"}</div></div>`).join("") || `<p class="hint">No actions.</p>`}</div></div>
+    </div></div>`;
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+};
+
+const _renderFootprint = renderFootprint;
+renderFootprint = async function renderFootprintWB() {
+  await _renderFootprint();
+  const trends = await api(`${CMS}/unhold/trends?days=14`).catch(() => null);
+  if (!trends) return;
+  const s = trends.series || [];
+  $("#footprint-body")?.insertAdjacentHTML("afterbegin", `<div class="kpis">
+    <div class="kpi"><span class="l">Sessions · 14 days</span><span class="v">${s.reduce((a, x) => a + x.sessions, 0)}</span>${sparkline(s.map((x) => x.sessions))}</div>
+    <div class="kpi ok"><span class="l">Containment</span><span class="v">${(trends.containment_bp / 100).toFixed(1)}%</span>${sparkline(s.map((x) => x.contained))}</div>
+    <div class="kpi warn"><span class="l">Escalations</span><span class="v">${s.reduce((a, x) => a + x.escalated, 0)}</span>${sparkline(s.map((x) => x.escalated))}</div>
+    <div class="kpi"><span class="l">Actions</span><span class="v">${s.reduce((a, x) => a + x.actions, 0)}</span>${sparkline(s.map((x) => x.actions))}</div></div>`);
+};
+
+/* ---------------- Access control: matrix & change log ---------------- */
+
+const _renderAdmin = renderAdmin;
+renderAdmin = async function renderAdminWB() {
+  await _renderAdmin();
+  const host = $("#admin-body");
+  const tabs = host?.querySelector(".tabs");
+  if (!tabs || !canFeature("admin", "manage_access")) return;
+  tabs.insertAdjacentHTML("beforeend", `
+    <button class="tab ${state.adminTab === "matrix" ? "is-active" : ""}" data-admin-tab="matrix">Permission matrix</button>
+    <button class="tab ${state.adminTab === "changelog" ? "is-active" : ""}" data-admin-tab="changelog">Change log</button>`);
+  if (state.adminTab === "matrix") {
+    tabs.querySelectorAll(".tab").forEach((t) => t.classList.toggle("is-active", t.dataset.adminTab === "matrix"));
+    const roles = state.adminRoles || []; const mods = state.adminModules || [];
+    const groups = ["work", "configure", "monitor", "sandbox"];
+    host.innerHTML = tabs.outerHTML + `<div class="card"><div class="card-head"><div><h2>Permission matrix</h2><p class="hint">Modules each role can open, with the number of features granted. Hover a cell for the feature list.</p></div></div>
+      <div class="table-wrap"><table class="data matrix"><thead><tr><th>Module</th>${roles.map((r) => `<th>${esc(r.role_name)}</th>`).join("")}</tr></thead>
+      <tbody>${groups.map((g) => {
+        const ms = mods.filter((m) => m.dashboard === g);
+        if (!ms.length) return "";
+        return `<tr><td colspan="${roles.length + 1}" class="stat-label" style="background:var(--surface-subtle)">${esc(humanize(g))}</td></tr>` + ms.map((m) => `<tr><td><strong>${esc(m.label)}</strong></td>${roles.map((r) => {
+          const p = r.permissions?.[m.key];
+          if (!p?.enabled) return `<td><span class="cross" aria-label="No access">—</span></td>`;
+          const feats = (m.features || []).filter((f) => p.features?.[f.key]);
+          return `<td title="${esc(feats.map((f) => f.label).join(", ") || "Open only")}"><span class="tick" aria-label="Access">✓</span>${(m.features || []).length ? ` <span class="muted" style="font-size:11px">${feats.length}/${m.features.length}</span>` : ""}</td>`;
+        }).join("")}</tr>`).join("");
+      }).join("")}</tbody></table></div></div>`;
+  } else if (state.adminTab === "changelog") {
+    tabs.querySelectorAll(".tab").forEach((t) => t.classList.toggle("is-active", t.dataset.adminTab === "changelog"));
+    const ev = await api(`${CMS}/audit/events?group=Access&limit=200`).catch(() => ({ items: [] }));
+    state.auditEvents = ev.items || [];
+    host.innerHTML = tabs.outerHTML + `<div class="card" style="padding:0"><div class="card-head" style="padding:14px 16px 0"><h2>Access change log</h2><span class="muted mono">${state.auditEvents.length}</span></div>
+      <div class="table-wrap"><table class="data"><thead><tr><th>When</th><th>By</th><th>Change</th><th>Details</th></tr></thead>
+      <tbody>${state.auditEvents.map((x, i) => `<tr class="row-link" tabindex="0" data-audit-idx="${i}"><td class="muted">${shortDateTime(x.created_at)}</td><td class="mono">${esc(x.actor)}</td>
+        <td class="strong">${esc(humanize(x.operation_type))}</td><td class="mono muted" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(JSON.stringify(x.payload || {}))}</td></tr>`).join("")
+        || `<tr><td colspan="4">${emptyCta({ icon: "key", title: "No access changes yet", text: "Creating or editing users, roles and teams is recorded here." })}</td></tr>`}</tbody></table></div></div>`;
+  }
+};
+
+/* ---------------- Account blocks: client-wide query ---------------- */
+
+const _renderBlocks = renderBlocks;
+renderBlocks = async function renderBlocksWB() {
+  if (state.blocksSelectedAccountId) return _renderBlocks();
+  if (state.view !== "blocks") return;
+  const body = $("#blocks-body");
+  body.innerHTML = skeleton("kpis") + skeleton("table", 6);
+  try {
+    const f = state.blockFilters || (state.blockFilters = { status: "ACTIVE" });
+    const q = new URLSearchParams();
+    for (const k of ["status", "level", "q"]) if (f[k]) q.set(k, f[k]);
+    const data = await api(`${CMS}/block-codes/applied?${q}`);
+    const top = Object.entries(data.by_alias || {}).sort((a, b) => b[1] - a[1]).slice(0, 4);
+    body.innerHTML = `
+      <div class="kpis">
+        <div class="kpi"><span class="l">${f.status === "ACTIVE" ? "Active blocks" : "Blocks"}</span><span class="v">${data.count}</span><span class="n">on ${data.accounts} accounts</span></div>
+        ${top.map(([a, n]) => `<button class="kpi" data-block-q="${esc(a)}"><span class="l">${esc(humanize(a))}</span><span class="v">${n}</span><span class="n">accounts</span></button>`).join("")}
+      </div>
+      <div class="card" style="padding:0">
+        <form data-form="x-block-filter" class="toolbar" style="padding:12px 14px 0">
+          <input class="grow" name="q" value="${esc(f.q || "")}" placeholder="Search customer, account, block code, reason…" aria-label="Search blocks" />
+          <select name="level" aria-label="Level"><option value="">Account &amp; card</option><option value="ACCOUNT" ${f.level === "ACCOUNT" ? "selected" : ""}>Account</option><option value="CARD" ${f.level === "CARD" ? "selected" : ""}>Card</option></select>
+          <select name="status" aria-label="Status"><option value="ACTIVE" ${f.status === "ACTIVE" ? "selected" : ""}>Active</option><option value="" ${!f.status ? "selected" : ""}>Including removed</option></select>
+          <button class="btn btn-sm" type="submit">Apply</button>
+        </form>
+        <div class="table-wrap" style="margin-top:8px"><table class="data">
+          <thead><tr><th>Account</th><th>Block</th><th>Level</th><th>Restricts</th><th>Applied</th><th>Reason</th><th></th></tr></thead>
+          <tbody>${data.items.map((b) => `<tr class="${b.type === "PERMANENT" ? "row-overdue" : ""}">
+            <td><a href="#/support/${esc(b.account_id)}" data-open-acct="${esc(b.account_id)}" class="strong">${esc(b.customer_name)}</a><div class="muted mono" style="font-size:11px">#${esc(b.account_number)}</div></td>
+            <td><div class="strong">${esc(humanize(b.alias))}</div>${badge(b.type, b.type === "PERMANENT" ? "bad" : "warn")} ${b.status !== "ACTIVE" ? badge("REMOVED", "plain") : ""}</td>
+            <td>${esc(humanize(b.level))}${b.card_id ? `<div class="muted mono" style="font-size:11px">${esc(b.card_id.slice(0, 12))}…</div>` : ""}</td>
+            <td style="max-width:260px"><div class="chips">${b.restricted.slice(0, 4).map((r) => `<span class="badge plain">${esc(humanize(r))}</span>`).join("")}${b.restricted.length > 4 ? `<span class="muted" title="${esc(b.restricted.map(humanize).join(", "))}">+${b.restricted.length - 4}</span>` : ""}</div></td>
+            <td>${shortDateTime(b.applied_at)}<div class="muted" style="font-size:11px">${esc(b.applied_by)} · ${esc(humanize(b.entry_event))}</div></td>
+            <td class="muted">${esc(b.reason || "—")}</td>
+            <td><button class="btn btn-secondary btn-sm" data-block-manage="${esc(b.account_id)}">Manage</button></td></tr>`).join("")
+            || `<tr><td colspan="7">${emptyCta({ icon: "lock", title: "No blocked accounts", text: "Blocks applied by delinquency, fraud or operators show up here." })}</td></tr>`}</tbody>
+        </table></div>
+      </div>`;
+  } catch (e) { body.innerHTML = errorCard(e, "blocks"); }
+};
+VIEW_LOADERS.blocks = () => { if (!state.actorSwitching) state.blocksSelectedAccountId = null; renderBlocks(); };
+VIEW_LOADERS.operations = () => { state.opsPending = state.opsPending || null; renderOperations(); };
+
+document.addEventListener("click", (e) => {
+  const m = e.target.closest("[data-block-manage]");
+  if (m) { state.blocksSelectedAccountId = m.dataset.blockManage; renderBlocks(); return; }
+  const bq = e.target.closest("[data-block-q]");
+  if (bq) { state.blockFilters = { ...(state.blockFilters || {}), q: bq.dataset.blockQ }; renderBlocks(); }
+});
+
+/* ---------------- enhancement forms ---------------- */
+
+window.handleEnhanceForm = async function handleEnhanceForm(kind, data, form) {
+  const acc = state.accountId;
+  const done = async (msg, refreshAcct = true) => { closeModal(); if (msg) toast(msg, "ok"); if (refreshAcct && acc) await refresh(); };
+  switch (kind) {
+    case "x-txn-filter":
+      state.txFilters = Object.fromEntries(Object.entries(data).filter(([, v]) => v));
+      return renderAccountPanel();
+    case "x-block-filter":
+      state.blockFilters = { status: data.status, level: data.level, q: data.q };
+      return renderBlocks();
+    case "x-a360-post-payment": {
+      const amount = rupeesToPaise(data.amount);
+      const { confirmed } = await confirmDialog({ title: "Post payment", message: `Post ${money(amount)} via ${data.channel} and apportion it now?`, confirmLabel: `Post ${money(amount)}` });
+      if (!confirmed) return;
+      const out = await api(`${CMS}/accounts/${acc}/repayments`, { method: "POST", body: { amount_paise: amount, channel: data.channel, external_ref: data.external_ref || null } });
+      await done(null);
+      const alloc = out.allocation || out;
+      return showHtmlModal("Payment posted", `<div class="effect-box">
+        <div class="list-row"><span class="k">Received</span><span class="v strong">${money(amount)}</span></div>
+        <div class="list-row"><span class="k">Apportioned</span><span class="v">${money(alloc.allocated_paise ?? amount)}</span></div>
+        ${alloc.surplus_paise ? `<div class="list-row"><span class="k">To surplus</span><span class="v">${money(alloc.surplus_paise)}</span></div>` : ""}
+        <div class="list-row"><span class="k">New outstanding</span><span class="v strong">${money(out.balance?.total_outstanding_paise)}</span></div>
+        <div class="list-row"><span class="k">Operation</span><span class="v mono">${esc(out.operation_id || "")}</span></div></div>
+        <p class="hint">See the full split in the Apportionment tab.</p>`);
+    }
+    case "x-a360-emi-convert": {
+      const ids = Array.from(form.querySelectorAll("[name=entry_ids]:checked")).map((x) => x.value);
+      if (!ids.length) { toast("Pick at least one purchase.", "error"); return; }
+      const quote = await api(`${CMS}/accounts/${acc}/loans/quotes`, { method: "POST", body: { entry_ids: ids, tenure_months: Number(data.tenure_months) } });
+      const q = { ...(quote.payload || {}), quote_id: quote.quote_id, expires_at: quote.expires_at };
+      const { confirmed } = await confirmDialog({
+        title: "Confirm EMI conversion", message: `Convert ${money(q.principal_paise)} over ${q.tenure_months} months? Quote valid until ${shortDateTime(q.expires_at)}.`,
+        detailHtml: `<div class="effect-box">
+          <div class="list-row"><span class="k">Monthly instalment</span><span class="v strong">${money(q.emi_amount_paise)}</span></div>
+          <div class="list-row"><span class="k">Interest rate</span><span class="v">${q.roi_bp != null ? `${(q.roi_bp / 100).toFixed(2)}% p.a.` : "—"}</span></div>
+          <div class="list-row"><span class="k">Total interest</span><span class="v">${money(q.total_interest_paise)}</span></div>
+          <div class="list-row"><span class="k">GST on interest</span><span class="v">${money(q.gst_on_interest_paise)}</span></div>
+          <div class="list-row"><span class="k">Total payable</span><span class="v strong">${money(q.total_payable_paise)}</span></div></div>`,
+        confirmLabel: "Convert to EMI",
+      });
+      if (!confirmed) return;
+      const out = await raiseSR("LOAN_CONVERSION", { quote_id: q.quote_id, entry_ids: ids, tenure_months: Number(data.tenure_months) }, "EMI conversion from Account 360");
+      srResultToast(out, "Converted to EMI");
+      return done(null);
+    }
+    case "x-a360-limit-decrease": {
+      const out = await raiseSR("LIMIT_DECREASE", { requested_limit_paise: rupeesToPaise(data.new_limit), reason: data.reason }, data.reason);
+      srResultToast(out, "Credit limit decreased");
+      return done(null);
+    }
+    case "x-a360-statement": {
+      const out = await api(`${CMS}/bills/${data.bill_id}/email`, { method: "POST", body: {} });
+      const c = out.communication || out;
+      closeModal();
+      toast(c.delivery_status === "BOUNCED" ? `Bounced: ${c.failure_reason || "no e-mail on file"}` : `Statement e-mailed to ${c.recipient}.`, c.delivery_status === "BOUNCED" ? "error" : "ok");
+      if (state.accountTab === "bills") renderAccountPanel();
+      return;
+    }
+    case "x-a360-contact-update": {
+      const out = await raiseSR("CONTACT_UPDATE", { mobile: data.mobile || null, email: data.email || null }, "Contact details updated");
+      srResultToast(out, "Contact details updated");
+      return done(null);
+    }
+    case "x-a360-address-change": {
+      const out = await raiseSR("ADDRESS_CHANGE", data, `${humanize(data.address_type)} address updated`);
+      srResultToast(out, "Address updated");
+      return done(null);
+    }
+    case "x-a360-card-pin": {
+      const out = await raiseSR("CARD_PIN_RESET", { card_id: data.card_id }, "PIN-set link requested");
+      const r = srResultToast(out, "PIN-set link sent");
+      await done(null, false);
+      if (r?.response_payload?.sent_to) toast(`PIN-set link sent to ${r.response_payload.sent_to}.`, "ok");
+      return;
+    }
+    case "x-a360-card-lock": {
+      const out = await raiseSR("CARD_BLOCK", { card_id: data.card_id, mode: "TEMPORARY", reason: data.reason || "Card locked" }, data.reason || "Card locked");
+      srResultToast(out, "Card locked");
+      return done(null);
+    }
+    case "x-a360-card-unlock": {
+      const out = await raiseSR("CARD_UNBLOCK", { card_id: data.card_id, reason: data.reason }, data.reason);
+      srResultToast(out, "Unlock requested");
+      return done(null);
+    }
+    case "x-a360-rewards-redeem": {
+      const out = await api(`${CMS}/accounts/${acc}/rewards/redeem`, { method: "POST", body: { points: Number(data.points) } });
+      await done(`${Number(data.points).toLocaleString("en-IN")} points redeemed as ${money(out.cash_value_paise)} statement credit.`);
+      return;
+    }
+    case "x-tx-refund": {
+      const amount = rupeesToPaise(data.amount);
+      await api(`${CMS}/settlements/${data.settlement_id}/refund`, { method: "POST", body: { amount_paise: amount, reason: data.reason } });
+      return done(`Refund of ${money(amount)} posted.`);
+    }
+    case "x-sr-assign": {
+      const id = form.dataset.requestId;
+      await api(`${CRM}/service-requests/${id}/assign`, { method: "POST", body: { team_id: data.team_id || null, assigned_to: data.assigned_to || null, clear_assignee: !data.assigned_to } });
+      toast("Ownership updated.", "ok");
+      await loadRequests(); return openRequest(id);
+    }
+    case "x-sr-escalate": {
+      const id = form.dataset.requestId;
+      await api(`${CRM}/service-requests/${id}/escalate`, { method: "POST", body: { reason: data.reason } });
+      toast("Escalated: priority raised and SLA tightened.", "ok");
+      await loadRequests(); return openRequest(id);
+    }
+    case "x-policy-draft": {
+      const pol = (state.policies || []).find((p) => p.policy_id === form.dataset.policyId);
+      let rules;
+      try { rules = collectRules(form); } catch { toast("One of the JSON fields is not valid JSON.", "error"); return; }
+      const out = await api(`${CMS}/programs/${encodeURIComponent(pol.program_id || state.policyProgram)}/policies`, {
+        method: "POST", body: { policy_category: pol.policy_category, policy_code: pol.policy_code, policy_name: pol.policy_name, rules, effective_from: data.effective_from, description: data.description },
+      });
+      const np = out.policy || out;
+      toast(`Draft v${np.version} saved. Another approver must activate it.`, "ok");
+      state.selectedPolicyId = np.policy_id; state.policyDiffAgainst = pol.policy_id;
+      return renderPolicies();
+    }
+    default:
+      toast(`Unhandled form ${kind}`, "error");
+  }
+};
+
+/* ---------------- boot ---------------- */
+
+boot = async function bootWB() {
+  try {
+    await loadActorAccess();
+    const programs = await api(`${CMS}/programs`);
+    if (!programs.items.length) { toast("No program seeded. Run `make reset`.", "error"); return; }
+    await loadRecent();
+    if (!location.hash || location.hash === "#" || location.hash === "#/") history.replaceState(null, "", "#/home");
+    await routeFromHash();
+    refreshCounts();
+  } catch (e) {
+    document.querySelectorAll(".view").forEach((v) => v.classList.remove("is-active"));
+    $("#view-home").classList.add("is-active");
+    $("#home-body").innerHTML = errorCard({ code: "OFFLINE", message: `Console could not reach the CMS: ${e.message}` }, "home");
+  }
+};
+
+boot();

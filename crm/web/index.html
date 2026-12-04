@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Unstop — Credit Core &amp; Operations Console</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231B4DFF'/><path d='M9 8v10a7 7 0 0 0 14 0V8' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round'/><circle cx='23' cy='8' r='2.5' fill='%2310B981'/></svg>" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="/console/styles.css?v=6" />
+<link rel="stylesheet" href="/console/workbench.css?v=6" />
+<script>try{if(localStorage.getItem("unstop.theme")==="dark")document.documentElement.dataset.theme="dark";if(localStorage.getItem("unstop.rail")==="collapsed")document.documentElement.dataset.rail="collapsed";}catch(e){}</script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13l3-8h12l3 8v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M3 13h5l1 3h6l1-3h5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12l3 3 5-6"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4l2 5-3 2a11 11 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A17 17 0 0 1 3 6a2 2 0 0 1 2-2z"/></symbol>
+  <symbol id="i-scale" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M5 21h14M6 7h12M6 7l-3 7a3 3 0 0 0 6 0zM18 7l-3 7a3 3 0 0 0 6 0z"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></symbol>
+  <symbol id="i-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h2l2-6 4 12 3-9 2 3h5"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
+  <symbol id="i-flask" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v6l-6 10a1 1 0 0 0 1 2h14a1 1 0 0 0 1-2L14 9V3"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.5-4.5"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v4l3 2"/><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></symbol>
+</svg>
+<a class="skip-link" href="#main-content">Skip to content</a>
+<div class="shell">
+  <aside class="rail" aria-label="Primary">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+          <path d="M6 5v9a6 6 0 0 0 12 0V5" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/>
+          <circle cx="18" cy="5" r="2.2" fill="#10B981"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-name">Unstop</div>
+        <div class="brand-sub">Credit Core &amp; Ops</div>
+      </div>
+      <button class="rail-toggle" id="rail-toggle" type="button" aria-label="Collapse navigation" title="Collapse navigation">
+        <svg aria-hidden="true"><use href="#i-collapse"/></svg>
+      </button>
+    </div>
+    <nav class="nav" id="nav" aria-label="Modules">
+    <div class="nav-group" data-group="work">
+      <div class="nav-group-label">Work</div>
+      <a class="nav-item" href="#/home" data-view="home" title="Home">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-home"/></svg>
+        <span class="nav-text"><span class="nav-label">Home</span><span class="nav-hint">What needs doing now</span></span>
+        <span class="nav-count" data-count="home" hidden></span>
+      </a>
+      <a class="nav-item" href="#/support" data-view="support" title="Account 360">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-user"/></svg>
+        <span class="nav-text"><span class="nav-label">Account 360</span><span class="nav-hint">Find a customer, act on an account</span></span>
+        <span class="nav-count" data-count="support" hidden></span>
+      </a>
+      <a class="nav-item" href="#/requests" data-view="requests" title="Service Requests">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-inbox"/></svg>
+        <span class="nav-text"><span class="nav-label">Service Requests</span><span class="nav-hint">Own, update and close requests</span></span>
+        <span class="nav-count" data-count="requests" hidden></span>
+      </a>
+      <a class="nav-item" href="#/operations" data-view="operations" title="Approvals & Back Office">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-check"/></svg>
+        <span class="nav-text"><span class="nav-label">Approvals & Back Office</span><span class="nav-hint">Approve NSTP, post adjustments</span></span>
+        <span class="nav-count" data-count="operations" hidden></span>
+      </a>
+      <a class="nav-item" href="#/collections" data-view="collections" title="Collections">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-phone"/></svg>
+        <span class="nav-text"><span class="nav-label">Collections</span><span class="nav-hint">Work delinquent accounts</span></span>
+        <span class="nav-count" data-count="collections" hidden></span>
+      </a>
+      <a class="nav-item" href="#/disputes" data-view="disputes" title="Disputes">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-scale"/></svg>
+        <span class="nav-text"><span class="nav-label">Disputes</span><span class="nav-hint">Move chargebacks to a decision</span></span>
+        <span class="nav-count" data-count="disputes" hidden></span>
+      </a>
+      <a class="nav-item" href="#/blocks" data-view="blocks" title="Account Blocks">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-lock"/></svg>
+        <span class="nav-text"><span class="nav-label">Account Blocks</span><span class="nav-hint">Who is blocked, and why</span></span>
+        <span class="nav-count" data-count="blocks" hidden></span>
+      </a>
+    </div>
+    <div class="nav-group" data-group="configure">
+      <div class="nav-group-label">Configure</div>
+      <a class="nav-item" href="#/programs" data-view="programs" title="Programs">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-layers"/></svg>
+        <span class="nav-text"><span class="nav-label">Programs</span><span class="nav-hint">Products and their health</span></span>
+        <span class="nav-count" data-count="programs" hidden></span>
+      </a>
+      <a class="nav-item" href="#/policies" data-view="policies" title="Policies">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-doc"/></svg>
+        <span class="nav-text"><span class="nav-label">Policies</span><span class="nav-hint">Draft, compare, approve versions</span></span>
+        <span class="nav-count" data-count="policies" hidden></span>
+      </a>
+      <a class="nav-item" href="#/block-defs" data-view="block-defs" title="Block Code Defs">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-shield"/></svg>
+        <span class="nav-text"><span class="nav-label">Block Code Defs</span><span class="nav-hint">Program block catalogue</span></span>
+        <span class="nav-count" data-count="block-defs" hidden></span>
+      </a>
+      <a class="nav-item" href="#/admin" data-view="admin" title="Access Control">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-key"/></svg>
+        <span class="nav-text"><span class="nav-label">Access Control</span><span class="nav-hint">Users, roles and permissions</span></span>
+        <span class="nav-count" data-count="admin" hidden></span>
+      </a>
+    </div>
+    <div class="nav-group" data-group="monitor">
+      <div class="nav-group-label">Monitor</div>
+      <a class="nav-item" href="#/audit" data-view="audit" title="Audit Trail">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-list"/></svg>
+        <span class="nav-text"><span class="nav-label">Audit Trail</span><span class="nav-hint">Who changed what, and when</span></span>
+        <span class="nav-count" data-count="audit" hidden></span>
+      </a>
+      <a class="nav-item" href="#/comms" data-view="comms" title="Statement E-mails">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-mail"/></svg>
+        <span class="nav-text"><span class="nav-label">Statement E-mails</span><span class="nav-hint">Delivery of statement e-mails</span></span>
+        <span class="nav-count" data-count="comms" hidden></span>
+      </a>
+      <a class="nav-item" href="#/batch" data-view="batch" title="Batch & Events">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-clock"/></svg>
+        <span class="nav-text"><span class="nav-label">Batch & Events</span><span class="nav-hint">EOD / SOD runs and day types</span></span>
+        <span class="nav-count" data-count="batch" hidden></span>
+      </a>
+      <a class="nav-item" href="#/agents" data-view="agents" title="Voice Agents">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-mic"/></svg>
+        <span class="nav-text"><span class="nav-label">Voice Agents</span><span class="nav-hint">Agents and their footprint</span></span>
+        <span class="nav-count" data-count="agents" hidden></span>
+      </a>
+      <a class="nav-item" href="#/calls" data-view="calls" title="Voice Sessions">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-wave"/></svg>
+        <span class="nav-text"><span class="nav-label">Voice Sessions</span><span class="nav-hint">Calls, transcripts, actions</span></span>
+        <span class="nav-count" data-count="calls" hidden></span>
+      </a>
+      <a class="nav-item" href="#/footprint" data-view="footprint" title="Voice Footprint">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-chart"/></svg>
+        <span class="nav-text"><span class="nav-label">Voice Footprint</span><span class="nav-hint">Containment and trends</span></span>
+        <span class="nav-count" data-count="footprint" hidden></span>
+      </a>
+    </div>
+    <div class="nav-group" data-group="sandbox">
+      <div class="nav-group-label">Sandbox</div>
+      <a class="nav-item" href="#/simulator" data-view="simulator" title="Book Simulator">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-flask"/></svg>
+        <span class="nav-text"><span class="nav-label">Book Simulator</span><span class="nav-hint">Isolated books, time travel</span></span>
+        <span class="nav-count" data-count="simulator" hidden></span>
+      </a>
+    </div>
+    </nav>
+    <div class="rail-foot">
+      <div class="env"><span class="dot"></span> <span class="rail-foot-text">Synthetic ledger · INR</span></div>
+      <div class="rail-links">
+        <a class="rail-link" href="/docs" target="_blank" rel="noreferrer">API docs ↗</a>
+        <a class="rail-link" href="/health" target="_blank" rel="noreferrer">Health ↗</a>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main" id="main-content">
+    <header class="topbar">
+      <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+      <button class="cmdk-btn" id="cmdk-open" type="button" aria-label="Search (Ctrl K)">
+        <svg aria-hidden="true"><use href="#i-search"/></svg>
+        <span>Search customers, accounts, requests…</span>
+        <kbd>⌘K</kbd>
+      </button>
+      <div class="topbar-right">
+        <div id="last-op-chip" class="op-chip" hidden title="Inspect last operation read-back"></div>
+        <button class="icon-btn" id="activity-open" type="button" aria-label="Recent activity" title="Recent activity">
+          <svg aria-hidden="true"><use href="#i-activity"/></svg>
+        </button>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">
+          <svg aria-hidden="true"><use href="#i-moon"/></svg>
+        </button>
+        <div id="account-chip" class="account-chip is-empty">No account selected</div>
+        <label class="operator" title="Switch active operator to test maker-checker &amp; RBAC permissions">
+          <span>Actor</span>
+          <select id="operator-select">
+            <option value="admin" selected>admin</option>
+            <option value="crm.agent">crm.agent</option>
+            <option value="ops.approver">ops.approver</option>
+            <option value="risk.lead">risk.lead</option>
+            <option value="collections.mgr">collections.mgr</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+<div class="content">
+      <section id="view-home" class="view">
+        <div class="view-head"><h1>Home</h1>
+          <p class="view-sub">Your approvals, breaches and follow-ups for today. Start here.</p></div>
+        <div id="home-body"></div>
+      </section>
+
+      <section id="view-disputes" class="view">
+        <div class="view-head"><h1>Disputes</h1>
+          <p class="view-sub">Every chargeback across the book. Move each one to a decision before its stage deadline.</p></div>
+        <div id="disputes-body"></div>
+      </section>
+
+      <section id="view-audit" class="view">
+        <div class="view-head"><h1>Audit Trail</h1>
+          <p class="view-sub">Every change to money, accounts, requests, access and configuration — who did it, with what input.</p></div>
+        <div id="audit-body"></div>
+      </section>
+
+      <section id="view-comms" class="view">
+        <div class="view-head"><h1>Statement E-mails</h1>
+          <p class="view-sub">Check a statement reached the customer, find bounces, and re-send.</p></div>
+        <div id="comms-body"></div>
+      </section>
+
+      <section id="view-support" class="view">
+        <div class="view-head">
+          <h1>Account 360</h1>
+          <p class="view-sub">Find a customer, then answer questions and act on their account.</p>
+        </div>
+        <div id="support-body">
+          <div class="empty-state">
+            <h2>Select a customer</h2>
+            <p>Search above by name, mobile, or CIF, or open a seeded profile below.</p>
+            <div class="quick-list" id="quick-customers"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-operations" class="view">
+        <div class="view-head ops-bar">
+          <div>
+            <h1>Approvals &amp; Back Office</h1>
+            <p class="view-sub">Approve or reject requests waiting on a checker, and post back-office adjustments.</p>
+          </div>
+          <div id="ops-actions-slot"></div>
+        </div>
+        <div id="ops-body"><div class="empty-state"><h2>Loading operations…</h2></div></div>
+      </section>
+
+      <section id="view-blocks" class="view">
+        <div class="view-head">
+          <h1>Account Blocks</h1>
+          <p class="view-sub">Accounts with an active block, what each block restricts, and who applied it.</p>
+        </div>
+        <div id="blocks-body"><div class="empty-state"><h2>Loading block codes…</h2></div></div>
+      </section>
+
+      <section id="view-collections" class="view">
+        <div class="view-head">
+          <h1>Collections</h1>
+          <p class="view-sub">Work the delinquent book: contact, record promises, assign, offer settlement.</p>
+        </div>
+        <div id="collections-body"></div>
+      </section>
+
+      <section id="view-block-defs" class="view">
+        <div class="view-head">
+          <h1>Program Block Code Definitions</h1>
+          <p class="view-sub">What each block code restricts, per program, and which wins when several apply.</p>
+        </div>
+        <div id="block-defs-body"></div>
+      </section>
+
+      <section id="view-batch" class="view">
+        <div class="view-head">
+          <h1>Batch &amp; Events</h1>
+          <p class="view-sub">Check the last EOD / SOD run and what each day type executes.</p>
+        </div>
+        <div id="batch-body"></div>
+      </section>
+
+      <section id="view-programs" class="view">
+        <div class="view-head">
+          <h1>Programs</h1>
+          <p class="view-sub">Each program's book, utilisation, delinquency and fee income — and its configuration.</p>
+        </div>
+        <div id="programs-body"></div>
+      </section>
+
+      <section id="view-simulator" class="view">
+        <div class="view-head">
+          <h1>Book Simulator</h1>
+          <p class="view-sub">Sandbox only: create books and move time through the real batch engine. Nothing here touches live accounts.</p>
+        </div>
+        <div id="sim-body"></div>
+      </section>
+
+      <section id="view-requests" class="view">
+        <div class="view-head">
+          <h1>Service Requests</h1>
+          <p class="view-sub">Pick up requests for your team, keep them inside SLA, escalate when stuck.</p>
+        </div>
+        <div id="requests-body"></div>
+      </section>
+
+      <section id="view-policies" class="view">
+        <div class="view-head">
+          <h1>Policies</h1>
+          <p class="view-sub">Draft a new version, compare it with the live one, and send it for approval. Live versions are never edited.</p>
+        </div>
+        <div id="policies-body"></div>
+      </section>
+
+      <section id="view-agents" class="view">
+        <div class="view-head">
+          <h1>Voice agents</h1>
+          <p class="view-sub">How each voice agent is performing and what it changed in the core.</p>
+        </div>
+        <div id="agents-body"></div>
+      </section>
+
+      <section id="view-calls" class="view">
+        <div class="view-head">
+          <h1>Voice Sessions</h1>
+          <p class="view-sub">Read a call's transcript and trace every action it took to its operation.</p>
+        </div>
+        <div id="calls-body"></div>
+      </section>
+
+      <section id="view-footprint" class="view">
+        <div class="view-head">
+          <h1>Voice Footprint</h1>
+          <p class="view-sub">Containment, escalations and money moved by the voice estate, over time.</p>
+        </div>
+        <div id="footprint-body"></div>
+      </section>
+
+      <section id="view-admin" class="view">
+        <div class="view-head">
+          <h1>Access Control</h1>
+          <p class="view-sub">Grant access by role, review the permission matrix, and see every access change.</p>
+        </div>
+        <div id="admin-body"></div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<div id="modal" class="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <h2 id="modal-title">Operation result</h2>
+      <button class="btn btn-quiet" id="modal-close">Close</button>
+    </div>
+    <div id="modal-body" class="modal-content"></div>
+  </div>
+</div>
+
+<div id="drawer" class="drawer" hidden></div>
+<div id="cmdk" class="cmdk-backdrop" hidden></div>
+<script src="/console/app.js?v=6"></script>
+<script src="/console/workbench.js?v=6"></script>
+<script src="/console/enhance.js?v=6"></script>
+</body>
+</html>

@@ -1,0 +1,140 @@
+"""CmsGateway abstraction decoupling Google ADK agent tools from raw SQLAlchemy ORM.
+
+Provides a clean interface so tools can run either in-process (default, zero HTTP
+hop on localhost/tests) or over HTTP against a remote Unstop Core CMS deployment.
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from typing import Any, Protocol
+
+from cms.core.db import session_scope
+from cms.core.ids import new
+from cms.models import VoiceAction, VoiceSession
+from cms.services.accounts import AccountService
+from cms.services.campaigns import CampaignService
+from cms.services.queries import QueryService
+from cms.services.service_requests import ServiceRequestService
+from cms.services.sr_policy import ServiceRequestPolicyService
+
+
+class CmsGateway(Protocol):
+    def get_account_view(self, account_id: str) -> dict[str, Any]: ...
+    def answer_query(self, account_id: str, query_code: str, params: dict, asked_by: str) -> dict[str, Any]: ...
+    def evaluate_sr_policy(
+        self, account_id: str, sr_code: str, *, fee_policy_code: str | None,
+        fee_charge_id: str | None, requested_amount_paise: int | None
+    ) -> dict[str, Any]: ...
+    def create_service_request(
+        self, *, account_id: str, catalogue_code: str, actor: str, description: str,
+        parameters: dict, channel: str, override_workflow: str | None,
+        override_team_code: str | None
+    ) -> dict[str, Any]: ...
+    def record_ptp(
+        self, task_id: str, *, ptp_date: date, ptp_amount_paise: int,
+        summary: str, voice_session_id: str | None
+    ) -> dict[str, Any]: ...
+    def record_voice_action(
+        self, session_id: str | None, *, action_type: str, reference_type: str | None,
+        reference_id: str | None, description: str, amount_paise: int = 0
+    ) -> None: ...
+    def mark_session_escalated(self, session_id: str | None, reason: str) -> None: ...
+
+
+class InProcessCmsGateway:
+    """Default gateway executing directly against CMS service classes inside session_scope()."""
+
+    def get_account_view(self, account_id: str) -> dict[str, Any]:
+        with session_scope() as session:
+            return AccountService(session).view(account_id)
+
+    def answer_query(self, account_id: str, query_code: str, params: dict, asked_by: str) -> dict[str, Any]:
+        with session_scope() as session:
+            return QueryService(session).answer(account_id, query_code, params=params, asked_by=asked_by)
+
+    def evaluate_sr_policy(
+        self, account_id: str, sr_code: str, *, fee_policy_code: str | None = None,
+        fee_charge_id: str | None = None, requested_amount_paise: int | None = None
+    ) -> dict[str, Any]:
+        with session_scope() as session:
+            return ServiceRequestPolicyService(session).evaluate(
+                account_id,
+                sr_code,
+                fee_policy_code=fee_policy_code,
+                fee_charge_id=fee_charge_id,
+                requested_amount_paise=requested_amount_paise,
+            )
+
+    def create_service_request(
+        self, *, account_id: str, catalogue_code: str, actor: str, description: str,
+        parameters: dict, channel: str = "VOICE", override_workflow: str | None = None,
+        override_team_code: str | None = None
+    ) -> dict[str, Any]:
+        with session_scope() as session:
+            sr = ServiceRequestService(session).create(
+                account_id=account_id,
+                catalogue_code=catalogue_code,
+                actor=actor,
+                description=description,
+                parameters=parameters,
+                channel=channel,
+                override_workflow=override_workflow,
+                override_team_code=override_team_code,
+            )
+            return {
+                "service_request_id": sr.service_request_id,
+                "status": sr.service_request_status,
+                "workflow_type": sr.workflow_type,
+                "resolution": sr.resolution,
+                "response_payload": sr.response_payload,
+            }
+
+    def record_ptp(
+        self, task_id: str, *, ptp_date: date, ptp_amount_paise: int,
+        summary: str, voice_session_id: str | None = None
+    ) -> dict[str, Any]:
+        with session_scope() as session:
+            task = CampaignService(session).record_outcome(
+                task_id,
+                status="PTP_CAPTURED",
+                outcome_summary=summary,
+                voice_session_id=voice_session_id,
+                ptp_date=ptp_date,
+                ptp_amount_paise=ptp_amount_paise,
+            )
+            return {"task_id": task.task_id, "status": task.status}
+
+    def record_voice_action(
+        self, session_id: str | None, *, action_type: str, reference_type: str | None,
+        reference_id: str | None, description: str, amount_paise: int = 0
+    ) -> None:
+        if not session_id:
+            return
+        with session_scope() as session:
+            if not session.get(VoiceSession, session_id):
+                return
+            session.add(
+                VoiceAction(
+                    voice_action_id=new("voice_action"),
+                    session_id=session_id,
+                    action_type=action_type,
+                    reference_type=reference_type,
+                    reference_id=reference_id,
+                    description=description[:240],
+                    amount_paise=int(amount_paise or 0),
+                    acted_at=datetime.now(timezone.utc),
+                )
+            )
+
+    def mark_session_escalated(self, session_id: str | None, reason: str) -> None:
+        if not session_id:
+            return
+        with session_scope() as session:
+            vs = session.get(VoiceSession, session_id)
+            if vs:
+                vs.escalated = True
+                vs.outcome = "ESCALATED"
+                vs.summary = f"Escalated: {reason}"[:400]
+
+
+DEFAULT_GATEWAY: CmsGateway = InProcessCmsGateway()

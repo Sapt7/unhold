@@ -1,0 +1,188 @@
+# Unstop — Credit Management System & Operations Console
+
+API-first credit management system (**Unstop Core**) for credit-card, loan, and
+credit-line-on-UPI programmes, paired with the **Unstop Console** for support,
+approvals, maker-checker governance, and operations.
+
+Synthetic data only. No live customer accounts, no PAN/CVV/PIN storage.
+
+## Quick start
+
+```bash
+make reset     # drop + seed client, products, programs, policies, scenarios
+make run       # http://127.0.0.1:8010/console/
+```
+
+* Console — <http://127.0.0.1:8010/console/>
+* API docs — <http://127.0.0.1:8010/docs>
+* Tests — `make test`
+* Ledger & limit integrity — `make verify`
+* Brand & Dashboard Design Guideline — [docs/04-unstop-brand-design-guideline.md](docs/04-unstop-brand-design-guideline.md)
+
+## What is inside
+
+**Hierarchy** — Client (bank) → CustomerRelationship → Customer (one per
+program) → Account. Product (CREDIT_CARD / CREDIT_LINE / PREPAID_CARD) → Program
+("Sapphiro Credit Card") → policies, block codes, accounts.
+
+**Authorisation and settlement are separate events.** An authorisation places a
+limit hold and posts nothing. Only a settlement creates ledger entries. Principal
+enters the principal sub-ledger only after settlement.
+
+**Ledger** — one voucher per financial event, balanced journal lines, and a
+single common ledger. Thirteen ledger codes, each with its own book: principal,
+EMI principal, repayment and surplus (both liabilities), fee and charge income,
+EMI interest, three GST codes, plus two system accounts so every voucher
+balances.
+
+**Statements come from cycles the client publishes.** Each program carries a
+`BILLING_CYCLE` policy listing the dates on which statements may be generated;
+the console is a picker over that list. A statement takes its cycle's
+transactions, sums their **due amounts** into TAD, computes MAD, and prints all of
+them in a PDF. Due amount exists only in the main ledger - individual ledgers
+record debits, credits and balances, not what the customer owes.
+
+**Refunds are settlements.** A refund is written to the settlement table against
+the original, then posts back to principal. A credit balance from a refund or an
+overpayment is swept into `SURPLUS` — a liability — so receivables never run
+negative and the customer's money is never a negative asset.
+
+**Code review** — findings and fixes in `docs/04-code-review.md`.
+
+**Three dashboards** — CRM (Account 360 and operations), Simulator (books, time
+travel, policies) and Unhold (voice agents, sessions, footprint).
+
+**Account 360** — tabs for overview, ledgers, transactions, statements, rewards,
+loans, form factors, channels and requests, with a detail screen behind every list.
+
+**Numeric ids** — every record gets a globally unique number, usable in URLs as an
+alias for its key (`/bills/189`) and searchable via `GET /search?q=`.
+
+**Channel limits** — POS, contactless, online, UPI and ATM caps, changed only
+through an approved request.
+
+**Catalogue and work** — every query is answered, logged and typed; requests and
+complaints carry a workflow (STP/NSTP), an owning team and a resolution that only
+a team member can give.
+
+**Simulator** — a sandbox book that advances day by day through the real EOD/SOD
+batch and generates statements at cycle ends.
+
+**Loan programs** — personal, auto and home loans are books of their own with
+configurable interest day counts; a loan policy on a card program is an EMI
+offering instead.
+
+**Limits** — ten parameters (total, used, cash used, Open To Buy, Cash Open To
+Buy, authorisation / dispute / surplus / EMI holds, surplus) with the four
+transitions and a policy deciding whether fees and interest consume limit.
+
+**Repayment apportionment** — a program policy chooses strict priority order or
+billing-cycle-first; both use taxes → fees and charges → EMI interest → EMI
+principal → cash principal → principal, FIFO within each tier. Every application
+is recorded against the bill, cycle, component and receivable ledger.
+
+**Delinquency** — DPD per bill, with bucket balances split into principal, EMI
+principal, EMI interest, fees, charges and GST; payments appropriated tax first.
+
+**Batch** — end-of-day and start-of-day jobs with per-day-type sequences
+(normal, billing cycle end, payment due date, real due date). End of day runs at
+23:59:59; start of day is refused until it completes.
+
+**Policies are atomic and program-scoped** — one per fee, one per waiver type,
+optional loan / foreclosure / cancellation policies. No policy means the action
+is not available; there is no global default.
+
+**Fees** — ten types. LPC is slab-only and financial charge is
+percentage-of-overdue-only; the rest are configurable. Every fee posts CGST+SGST
+(or IGST) on the same voucher.
+
+**Waivers** — fee, charge and EMI interest waivers are logged reversals of income,
+permitted only by the matching program policy.
+
+**Interest** — revolving interest is the *financial charge*. The end-of-day job
+`FC_ACCRUAL` accrues it daily, off the ledger, at `percentage_bp / 365` on
+PRINCIPAL + CASH_PRINCIPAL (fees and GST excluded). It skips NPA accounts and any
+account whose block code stops `INTEREST_ACCRUAL`. `FC_LIQUIDATION` posts the
+accrued amount at billing-cycle end as a FINANCIAL_CHARGE fee, with its GST on
+the same voucher. EMI interest is
+separate: it is fixed when the loan is booked and posted with each instalment.
+
+**Disputes** — a dispute places a hold on the disputed amount and moves through
+investigation stages. Resolution, full or partial, goes either way: merchant
+liable releases the hold; customer liable puts the debit back on the ledger. Each
+step is a recorded operation.
+
+**Rewards** — a `REWARDS` program policy sets the earn rate per ₹100, the value
+of a point, the minimum redemption and the excluded transaction types.
+Redemption posts a statement credit.
+
+**Collections** — a queue by DPD bucket, with contact logs, promises to pay (one
+open at a time; promises past their date are marked BROKEN), assignment, notes,
+OTS and write-off requests.
+
+**Work ownership** — every service request carries an owning team, an assignee,
+an SLA due time (ON_TRACK / AT_RISK / BREACHED) and an escalation level.
+Approvers see an effect preview first. Bulk approval enforces maker-checker:
+nobody approves their own request.
+
+**Policy maker-checker** — a new policy version is a draft. Someone other than
+the drafter activates it or rejects it, and versions can be diffed.
+
+**Audit** — every mutation is an Operation row (actor, payload, result), browsed
+in the Audit trail and the activity drawer and exportable as CSV.
+
+**Statement e-mails** — the only communications log. Each statement e-mail is
+logged with its delivery status and can be resent.
+
+## Console
+
+Grouped rail (Work / Configure / Monitor / Sandbox) with hash routes
+(`#/home`, `#/support/<account>`, `#/collections/<account>`, `#/disputes/<id>`),
+breadcrumbs, a ⌘K (or `/`) command palette, an activity drawer, dark mode and a
+collapsible rail. Modules a role cannot use are hidden from the rail; opening one
+directly shows a permission screen. The Home page lists what needs attention for
+the current operator.
+
+The scripts load in order `app.js` → `workbench.js` → `enhance.js`. The later
+two override functions from `app.js` by assignment, and `enhance.js` calls
+`boot()`. Forms prefixed `x-` are handled in `workbench.js` / `enhance.js`.
+
+## Conventions worth knowing before reading code
+
+* Money is **integer paise** with a `_paise` suffix, everywhere.
+* Mutations accept `Idempotency-Key` and return `operation_id`;
+  `GET /operations/{id}` reads back what actually happened.
+* Errors are `{"error": {"code", "message", "details"}}` with stable codes.
+* Permanent block codes cannot be removed by any code path.
+
+## Layout
+
+```
+app.py               app factory; two API namespaces; static console
+cms/core/            config, db, money, ids, errors, UTC timestamp type
+cms/domain/          enums, chart of accounts, fee type registry
+cms/models.py        persistence
+cms/services/        one module per business concern
+cms/api/             HTTP surface + serialisers
+cms/seed.py          reproducible synthetic client, programs and scenarios
+crm/api.py           service requests + support context
+crm/web/             console (index.html, app.js, workbench.js, enhance.js, styles.css, workbench.css)
+cms/tests/           250 tests: ledger, cycles, statements, limits, loans, batch, policies
+docs/                specification review, architecture, implementation notes
+```
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/01-unhold-vegapay-review.md](docs/01-unhold-vegapay-review.md) | Review of the Unhold spec and the CMS product spec: mapping, 18 gaps |
+| [docs/02-two-engine-architecture.md](docs/02-two-engine-architecture.md) | CMS ⇄ Unhold boundary and API contract |
+| [docs/03-cms-implementation.md](docs/03-cms-implementation.md) | Hierarchy, ledger, policies, invariants, omissions |
+| [docs/reference/](docs/reference/) | Extracted text of both source PDFs |
+
+## Not built
+
+Application, lead, applicant, vKYC, offer, general ledger/CBS mapping, bureau
+reporting, batch settlement, and real e-mail delivery (statement e-mails are
+simulated).
+See `docs/03-cms-implementation.md` §12.

@@ -1,0 +1,8 @@
+fastapi==0.165.0
+uvicorn[standard]
+sqlalchemy==2.1.9
+pydantic==2.14.4
+httpx
+pytest
+google-adk>=2.0.0
+python-dotenv

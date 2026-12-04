@@ -1,0 +1,571 @@
+"""Admin User Access Management (RBAC): Roles, Teams, and Users.
+
+Rules enforced here:
+- Every Role defines module-level On/Off toggles and per-feature permissions.
+- Every Team is assigned a single Role shared by all its members.
+- Every User either belongs to a Team (inheriting that Team's Role) OR has a
+  Direct Role assigned — NEVER both (USER_IN_TEAM_NO_DIRECT_ROLE).
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from cms.core.errors import Conflict, NotFound
+from cms.core.ids import new
+from cms.models import AccessRole, AccessTeam, AccessUser
+
+DASHBOARDS: list[dict[str, str]] = [
+    {"key": "work", "label": "Work", "description": "Home, Account 360, requests, approvals, collections, disputes and account blocks"},
+    {"key": "configure", "label": "Configure", "description": "Programs, policies, block code definitions and access control"},
+    {"key": "monitor", "label": "Monitor", "description": "Batch, audit trail, statement e-mails and the voice estate"},
+    {"key": "sandbox", "label": "Sandbox", "description": "Book simulator driven by the real EOD/SOD batch"},
+]
+
+MODULES: list[dict[str, Any]] = [
+    {
+        "key": "home", "dashboard": "work", "label": "Home",
+        "description": "Personal work summary: approvals, SLA risk, collections and batch status",
+        "features": [{"key": "view_home", "label": "View Home"}],
+    },
+    {
+        "key": "support",
+        "dashboard": "work",
+        "label": "Account 360",
+        "description": "Single-account support context, queries, and customer actions",
+        "features": [
+            {"key": "view_details", "label": "View Details"},
+            {"key": "post_payment", "label": "Post Payment"},
+            {"key": "log_waiver", "label": "Log Waiver"},
+            {"key": "emi_interest_waiver", "label": "Waive EMI Interest"},
+            {"key": "emi_conversion", "label": "Convert to EMI"},
+            {"key": "limit_increase", "label": "Credit Limit Increase"},
+            {"key": "limit_decrease", "label": "Credit Limit Decrease"},
+            {"key": "account_closure", "label": "Account Closure"},
+            {"key": "card_block", "label": "Card Block (Temp / Perm)"},
+            {"key": "card_lock", "label": "Card Lock / Unlock"},
+            {"key": "card_pin", "label": "Send PIN-set Link"},
+            {"key": "card_replacement", "label": "Card Replacement"},
+            {"key": "supplementary_card", "label": "Supplementary Card"},
+            {"key": "addon_card", "label": "Add-On Card"},
+            {"key": "channel_controls", "label": "Channel Controls"},
+            {"key": "raise_chargeback", "label": "Raise Chargeback"},
+            {"key": "surplus_withdrawal", "label": "Surplus Withdrawal to Bank"},
+            {"key": "statement_email", "label": "E-mail / Download Statement"},
+            {"key": "contact_update", "label": "Update Contact & Address"},
+            {"key": "rewards", "label": "Redeem Rewards"},
+        ],
+    },
+    {
+        "key": "requests",
+        "dashboard": "work",
+        "label": "Service Requests",
+        "description": "Service request register, assignment, SLA and escalation",
+        "features": [
+            {"key": "view_requests", "label": "View Details"},
+            {"key": "raise_request", "label": "Raise Request"},
+            {"key": "update_request", "label": "Update Status & Remarks"},
+            {"key": "assign_request", "label": "Assign Team / Owner"},
+            {"key": "escalate_request", "label": "Escalate"},
+        ],
+    },
+    {
+        "key": "operations",
+        "dashboard": "work",
+        "label": "Approvals & Back Office",
+        "description": "Client-wide NSTP approval queue and direct back-office postings",
+        "features": [
+            {"key": "view_queue", "label": "View Queue"},
+            {"key": "approve_nstp", "label": "Approve or Reject NSTP"},
+            {"key": "bulk_approve", "label": "Bulk Approve / Reject"},
+            {"key": "manage_chargebacks", "label": "Advance & Resolve Chargebacks"},
+            {"key": "create_settlement", "label": "Create Direct Settlement"},
+            {"key": "post_fee", "label": "Post Fee or Charge"},
+            {"key": "record_repayment", "label": "Record Repayment"},
+            {"key": "bank_closure", "label": "Bank Closure & Write-Off"},
+        ],
+    },
+    {
+        "key": "collections",
+        "dashboard": "work",
+        "label": "Collections",
+        "description": "Delinquent accounts: ownership, contact log, promises to pay, OTS and write-off",
+        "features": [
+            {"key": "view_collections", "label": "View Delinquent Accounts"},
+            {"key": "log_contact", "label": "Log Contact & Notes"},
+            {"key": "record_ptp", "label": "Record Promise to Pay"},
+            {"key": "assign_collector", "label": "Assign Collector"},
+            {"key": "offer_ots", "label": "Offer One-Time Settlement"},
+            {"key": "write_off", "label": "Write Off Account"},
+        ],
+    },
+    {
+        "key": "disputes",
+        "dashboard": "work",
+        "label": "Disputes",
+        "description": "Client-wide chargeback register, stages, provisional credit and resolution",
+        "features": [
+            {"key": "view_disputes", "label": "View Disputes"},
+            {"key": "manage_disputes", "label": "Advance, Credit & Resolve"},
+        ],
+    },
+    {
+        "key": "blocks",
+        "dashboard": "work",
+        "label": "Account Blocks",
+        "description": "Accounts with active block codes, and their effective restrictions",
+        "features": [
+            {"key": "view_blocks", "label": "View Details"},
+            {"key": "apply_temp_block", "label": "Apply Temporary Block"},
+            {"key": "apply_perm_block", "label": "Apply Permanent Block"},
+            {"key": "remove_block", "label": "Remove Temporary Block"},
+        ],
+    },
+    {
+        "key": "programs",
+        "dashboard": "configure",
+        "label": "Programs",
+        "description": "Credit programs, configuration and program metrics",
+        "features": [
+            {"key": "view_programs", "label": "View Programs"},
+        ],
+    },
+    {
+        "key": "policies",
+        "dashboard": "configure",
+        "label": "Policies",
+        "description": "Policies attached to a program, versions, diffs and maker-checker activation",
+        "features": [
+            {"key": "view_policies", "label": "View Policies"},
+            {"key": "create_policy", "label": "Draft a New Version"},
+            {"key": "activate_policy", "label": "Approve & Activate Version"},
+        ],
+    },
+    {
+        "key": "block-defs",
+        "dashboard": "configure",
+        "label": "Block Code Definitions",
+        "description": "Program-wise block code definitions and function matrices",
+        "features": [
+            {"key": "view_block_defs", "label": "View Block Code Definitions"},
+        ],
+    },
+    {
+        "key": "admin",
+        "dashboard": "configure",
+        "label": "Access Control",
+        "description": "Users, roles, teams, permission matrix and change log",
+        "features": [
+            {"key": "manage_access", "label": "Manage Access Control"},
+        ],
+    },
+    {
+        "key": "batch",
+        "dashboard": "monitor",
+        "label": "Batch & Events",
+        "description": "Day types, EOD / SOD job runs and the event outbox",
+        "features": [
+            {"key": "view_batch", "label": "View Details"},
+            {"key": "run_batch", "label": "Run EOD / SOD"},
+        ],
+    },
+    {
+        "key": "audit", "dashboard": "monitor", "label": "Audit Trail",
+        "description": "Every mutation: who, what, on which account, when",
+        "features": [{"key": "view_audit", "label": "View Audit Trail"}],
+    },
+    {
+        "key": "comms", "dashboard": "monitor", "label": "Statement E-mails",
+        "description": "Statement e-mail delivery log",
+        "features": [
+            {"key": "view_comms", "label": "View Delivery Log"},
+            {"key": "resend_statement", "label": "Re-send Statement"},
+        ],
+    },
+    {
+        "key": "agents", "dashboard": "monitor", "label": "Voice Agents",
+        "description": "Voice agents, outbound campaigns and the ADK console",
+        "features": [{"key": "view_agents", "label": "View Agents"}],
+    },
+    {
+        "key": "calls", "dashboard": "monitor", "label": "Voice Sessions",
+        "description": "Calls, transcripts and the operations each produced",
+        "features": [{"key": "view_sessions", "label": "View Sessions"}],
+    },
+    {
+        "key": "footprint", "dashboard": "monitor", "label": "Voice Footprint",
+        "description": "Estate totals and daily trends",
+        "features": [{"key": "view_footprint", "label": "View Footprint"}],
+    },
+    {
+        "key": "simulator",
+        "dashboard": "sandbox",
+        "label": "Simulator",
+        "description": "Isolated book time-travel sandbox",
+        "features": [
+            {"key": "view_simulator", "label": "View Details"},
+            {"key": "run_simulator", "label": "Create & Advance Books"},
+        ],
+    },
+]
+
+
+def normalize_permissions(permissions: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    permissions = permissions or {}
+    out: dict[str, dict[str, Any]] = {}
+    for m in MODULES:
+        mk = m["key"]
+        incoming = permissions.get(mk) or {}
+        mod_enabled = bool(incoming.get("enabled", False))
+        in_feats = incoming.get("features") or {}
+        out[mk] = {
+            "enabled": mod_enabled,
+            "features": {
+                f["key"]: bool(mod_enabled and in_feats.get(f["key"], False))
+                for f in m["features"]
+            },
+        }
+    return out
+
+
+def _all_perms(enabled: bool = True) -> dict[str, dict[str, Any]]:
+    return {
+        m["key"]: {
+            "enabled": enabled,
+            "features": {f["key"]: enabled for f in m["features"]},
+        }
+        for m in MODULES
+    }
+
+
+def _preset(enabled_modules: set[str], disabled_features: dict[str, set[str]] | None = None):
+    disabled_features = disabled_features or {}
+    out: dict[str, dict[str, Any]] = {}
+    for m in MODULES:
+        on = m["key"] in enabled_modules
+        off_f = disabled_features.get(m["key"], set())
+        out[m["key"]] = {
+            "enabled": on,
+            "features": {f["key"]: (on and f["key"] not in off_f) for f in m["features"]},
+        }
+    return out
+
+
+DEFAULT_ROLES: list[tuple[str, str, str, dict[str, Any]]] = [
+    ("ADMIN", "Platform Admin", "Full access across every module and feature", _all_perms(True)),
+    ("AGENT", "Support Agent", "Account 360 support, temporary blocks, and service requests",
+     _preset({"home", "support", "blocks", "requests", "disputes", "comms"},
+             {"blocks": {"apply_perm_block"}, "disputes": {"manage_disputes"},
+              "requests": {"escalate_request"}, "support": {"limit_decrease"}})),
+    ("APPROVER", "Operations Approver", "Client-wide NSTP approvals, chargebacks, and direct postings",
+     _preset({"home", "support", "operations", "blocks", "batch", "simulator", "requests",
+              "disputes", "audit", "comms", "policies", "programs"},
+             {"blocks": {"apply_perm_block"}, "policies": {"create_policy"}})),
+    ("RISK_LEAD", "Risk & Fraud Lead", "Permanent blocks, fraud controls, and chargeback governance",
+     _preset({"home", "support", "operations", "blocks", "requests", "disputes", "audit",
+              "collections", "policies", "programs"},
+             {"operations": {"create_settlement", "post_fee", "record_repayment"},
+              "collections": {"write_off", "offer_ots"}})),
+    ("COLLECTIONS", "Collections Manager", "Delinquency, ageing, OTS, and collections operations",
+     _preset({"home", "support", "operations", "batch", "requests", "collections",
+              "disputes", "comms", "agents", "calls"},
+             {"operations": {"create_settlement"}, "disputes": {"manage_disputes"}})),
+]
+
+DEFAULT_TEAMS: list[tuple[str, str, str, str]] = [
+    ("SUPPORT_DESK", "Support Desk", "Frontline customer support agents", "AGENT"),
+    ("OPS_DESK", "Operations Desk", "Back-office approvers and settlement ops", "APPROVER"),
+]
+
+# (user_code, full_name, email, team_code_or_none, direct_role_code_or_none)
+DEFAULT_USERS: list[tuple[str, str, str, str | None, str | None]] = [
+    ("admin", "Platform Admin", "admin@unstop.bank", None, "ADMIN"),
+    ("crm.agent", "Support Agent", "agent@unstop.bank", "SUPPORT_DESK", None),
+    ("ops.approver", "Operations Approver", "approver@unstop.bank", "OPS_DESK", None),
+    ("risk.lead", "Risk & Fraud Lead", "risk@unstop.bank", None, "RISK_LEAD"),
+    ("collections.mgr", "Collections Manager", "collections@unstop.bank", None, "COLLECTIONS"),
+]
+
+
+class RbacService:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def ensure_defaults(self) -> None:
+        roles_by_code = {
+            r.role_code: r for r in self.session.scalars(select(AccessRole))
+        }
+        changed = False
+        for code, name, desc, perms in DEFAULT_ROLES:
+            if code not in roles_by_code:
+                r = AccessRole(role_id=new("access_role"), role_code=code,
+                               role_name=name, description=desc,
+                               permissions=deepcopy(perms))
+                self.session.add(r)
+                roles_by_code[code] = r
+                changed = True
+        if changed:
+            self.session.flush()
+
+        teams_by_code = {
+            t.team_code: t for t in self.session.scalars(select(AccessTeam))
+        }
+        t_changed = False
+        for tcode, tname, desc, rcode in DEFAULT_TEAMS:
+            if tcode not in teams_by_code:
+                t = AccessTeam(access_team_id=new("access_team"), team_code=tcode,
+                               team_name=tname, description=desc,
+                               role_id=roles_by_code[rcode].role_id)
+                self.session.add(t)
+                teams_by_code[tcode] = t
+                t_changed = True
+        if t_changed:
+            self.session.flush()
+
+        users_by_code = {
+            u.user_code: u for u in self.session.scalars(select(AccessUser))
+        }
+        u_changed = False
+        for ucode, uname, email, tcode, rcode in DEFAULT_USERS:
+            if ucode not in users_by_code:
+                u = AccessUser(
+                    access_user_id=new("access_user"),
+                    user_code=ucode, full_name=uname, email=email, status="ACTIVE",
+                    team_id=teams_by_code[tcode].access_team_id if tcode else None,
+                    direct_role_id=roles_by_code[rcode].role_id if rcode else None,
+                )
+                self.session.add(u)
+                u_changed = True
+        if u_changed:
+            self.session.flush()
+
+    # -- Roles -------------------------------------------------------------
+    def list_roles(self) -> list[AccessRole]:
+        self.ensure_defaults()
+        return list(self.session.scalars(select(AccessRole).order_by(AccessRole.role_name)))
+
+    def create_role(self, *, role_code: str, role_name: str,
+                    description: str | None = None,
+                    permissions: dict[str, Any] | None = None) -> AccessRole:
+        self.ensure_defaults()
+        code = role_code.strip().upper().replace(" ", "_")
+        if self.session.scalar(select(AccessRole).where(AccessRole.role_code == code)):
+            raise Conflict("role code already exists", code="DUPLICATE_ROLE")
+        role = AccessRole(
+            role_id=new("access_role"), role_code=code, role_name=role_name.strip(),
+            description=description, permissions=normalize_permissions(permissions))
+        self.session.add(role)
+        self.session.flush()
+        return role
+
+    def update_role(self, role_id: str, *, role_name: str | None = None,
+                    description: str | None = None,
+                    permissions: dict[str, Any] | None = None) -> AccessRole:
+        self.ensure_defaults()
+        role = self.session.get(AccessRole, role_id)
+        if not role:
+            raise NotFound("role not found", details={"role_id": role_id})
+        if role_name is not None:
+            role.role_name = role_name.strip()
+        if description is not None:
+            role.description = description
+        if permissions is not None:
+            role.permissions = normalize_permissions(permissions)
+        self.session.flush()
+        return role
+
+    # -- Teams -------------------------------------------------------------
+    def list_teams(self) -> list[dict[str, Any]]:
+        self.ensure_defaults()
+        teams = list(self.session.scalars(select(AccessTeam).order_by(AccessTeam.team_name)))
+        roles = {r.role_id: r for r in self.session.scalars(select(AccessRole))}
+        users = list(self.session.scalars(select(AccessUser).order_by(AccessUser.full_name)))
+        by_team: dict[str, list[AccessUser]] = {}
+        for u in users:
+            if u.team_id:
+                by_team.setdefault(u.team_id, []).append(u)
+        out = []
+        for t in teams:
+            role = roles.get(t.role_id)
+            members = by_team.get(t.access_team_id, [])
+            out.append({
+                "access_team_id": t.access_team_id,
+                "team_code": t.team_code,
+                "team_name": t.team_name,
+                "description": t.description,
+                "role_id": t.role_id,
+                "role_code": role.role_code if role else None,
+                "role_name": role.role_name if role else None,
+                "member_ids": [m.access_user_id for m in members],
+                "members": [{"access_user_id": m.access_user_id, "user_code": m.user_code,
+                             "full_name": m.full_name} for m in members],
+            })
+        return out
+
+    def create_team(self, *, team_code: str, team_name: str, role_id: str,
+                    description: str | None = None,
+                    member_user_ids: list[str] | None = None) -> AccessTeam:
+        self.ensure_defaults()
+        code = team_code.strip().upper().replace(" ", "_")
+        if self.session.scalar(select(AccessTeam).where(AccessTeam.team_code == code)):
+            raise Conflict("team code already exists", code="DUPLICATE_TEAM")
+        if not self.session.get(AccessRole, role_id):
+            raise NotFound("role not found", details={"role_id": role_id})
+        team = AccessTeam(access_team_id=new("access_team"), team_code=code,
+                          team_name=team_name.strip(), description=description,
+                          role_id=role_id)
+        self.session.add(team)
+        self.session.flush()
+        if member_user_ids:
+            self._set_team_members(team.access_team_id, member_user_ids)
+        return team
+
+    def update_team(self, access_team_id: str, *, team_name: str | None = None,
+                    description: str | None = None, role_id: str | None = None,
+                    member_user_ids: list[str] | None = None) -> AccessTeam:
+        self.ensure_defaults()
+        team = self.session.get(AccessTeam, access_team_id)
+        if not team:
+            raise NotFound("team not found", details={"access_team_id": access_team_id})
+        if team_name is not None:
+            team.team_name = team_name.strip()
+        if description is not None:
+            team.description = description
+        if role_id is not None:
+            if not self.session.get(AccessRole, role_id):
+                raise NotFound("role not found", details={"role_id": role_id})
+            team.role_id = role_id
+        if member_user_ids is not None:
+            self._set_team_members(access_team_id, member_user_ids)
+        self.session.flush()
+        return team
+
+    def _set_team_members(self, access_team_id: str, member_user_ids: list[str]) -> None:
+        desired = set(member_user_ids)
+        # Clear users removed from this team
+        for u in self.session.scalars(select(AccessUser).where(AccessUser.team_id == access_team_id)):
+            if u.access_user_id not in desired:
+                u.team_id = None
+        # Assign desired users to this team and clear any direct role (invariant!)
+        for uid in desired:
+            u = self.session.get(AccessUser, uid)
+            if not u:
+                raise NotFound("user not found", details={"access_user_id": uid})
+            u.team_id = access_team_id
+            u.direct_role_id = None
+        self.session.flush()
+
+    # -- Users -------------------------------------------------------------
+    def _effective_role(self, user: AccessUser) -> AccessRole | None:
+        if user.team_id:
+            team = self.session.get(AccessTeam, user.team_id)
+            if team:
+                return self.session.get(AccessRole, team.role_id)
+        if user.direct_role_id:
+            return self.session.get(AccessRole, user.direct_role_id)
+        return None
+
+    def user_by_code(self, user_code: str) -> AccessUser | None:
+        self.ensure_defaults()
+        return self.session.scalar(
+            select(AccessUser).where(AccessUser.user_code == user_code))
+
+    def serialize_user(self, u: AccessUser) -> dict[str, Any]:
+        team = self.session.get(AccessTeam, u.team_id) if u.team_id else None
+        role = self._effective_role(u)
+        return {
+            "access_user_id": u.access_user_id,
+            "user_code": u.user_code,
+            "full_name": u.full_name,
+            "email": u.email,
+            "status": u.status,
+            "team_id": u.team_id,
+            "team_name": team.team_name if team else None,
+            "direct_role_id": u.direct_role_id,
+            "effective_role_id": role.role_id if role else None,
+            "effective_role_code": role.role_code if role else None,
+            "effective_role_name": role.role_name if role else None,
+            "role": role.role_code if role else "NONE",
+            "permissions": role.permissions if role else _all_perms(False),
+        }
+
+    def list_users(self) -> list[dict[str, Any]]:
+        self.ensure_defaults()
+        users = list(self.session.scalars(select(AccessUser).order_by(AccessUser.user_code)))
+        return [self.serialize_user(u) for u in users]
+
+    def create_user(self, *, user_code: str, full_name: str, email: str | None = None,
+                    team_id: str | None = None,
+                    direct_role_id: str | None = None) -> AccessUser:
+        self.ensure_defaults()
+        code = user_code.strip().lower()
+        if self.session.scalar(select(AccessUser).where(AccessUser.user_code == code)):
+            raise Conflict("user code already exists", code="DUPLICATE_USER")
+        if team_id and direct_role_id:
+            raise Conflict(
+                "a user belonging to a team cannot have a direct role assigned",
+                code="USER_IN_TEAM_NO_DIRECT_ROLE")
+        if team_id and not self.session.get(AccessTeam, team_id):
+            raise NotFound("team not found", details={"team_id": team_id})
+        if direct_role_id and not self.session.get(AccessRole, direct_role_id):
+            raise NotFound("role not found", details={"role_id": direct_role_id})
+        user = AccessUser(
+            access_user_id=new("access_user"), user_code=code,
+            full_name=full_name.strip(), email=email, status="ACTIVE",
+            team_id=team_id or None, direct_role_id=direct_role_id or None)
+        self.session.add(user)
+        self.session.flush()
+        return user
+
+    def update_user(self, access_user_id: str, *, full_name: str | None = None,
+                    email: str | None = None, status: str | None = None,
+                    team_id: str | None = ..., direct_role_id: str | None = ...) -> AccessUser:
+        self.ensure_defaults()
+        user = self.session.get(AccessUser, access_user_id)
+        if not user:
+            raise NotFound("user not found", details={"access_user_id": access_user_id})
+        new_team = user.team_id if team_id is ... else (team_id or None)
+        new_role = user.direct_role_id if direct_role_id is ... else (direct_role_id or None)
+        if new_team and new_role:
+            raise Conflict(
+                "a user belonging to a team cannot have a direct role assigned",
+                code="USER_IN_TEAM_NO_DIRECT_ROLE")
+        if new_team and not self.session.get(AccessTeam, new_team):
+            raise NotFound("team not found", details={"team_id": new_team})
+        if new_role and not self.session.get(AccessRole, new_role):
+            raise NotFound("role not found", details={"role_id": new_role})
+        if full_name is not None:
+            user.full_name = full_name.strip()
+        if email is not None:
+            user.email = email
+        if status is not None:
+            user.status = status
+        user.team_id = new_team
+        user.direct_role_id = new_role
+        self.session.flush()
+        return user
+
+    def get_by_code(self, user_code: str) -> dict[str, Any]:
+        self.ensure_defaults()
+        u = self.session.scalar(select(AccessUser).where(AccessUser.user_code == user_code))
+        if not u:
+            # An unknown actor has no role and therefore no permissions. Returning
+            # admin rights here would make every spelling mistake a superuser.
+            return {"user_code": user_code, "full_name": user_code,
+                    "role": None, "permissions": _all_perms(False)}
+        return self.serialize_user(u)
+
+    def update_permissions_by_code(self, user_code: str, permissions: dict[str, Any]) -> dict[str, Any]:
+        """Backward-compatible helper: updates the effective role's permissions."""
+        self.ensure_defaults()
+        u = self.session.scalar(select(AccessUser).where(AccessUser.user_code == user_code))
+        if not u:
+            raise NotFound("user not found", details={"user_code": user_code})
+        role = self._effective_role(u)
+        if role:
+            role.permissions = normalize_permissions(permissions)
+            self.session.flush()
+        return self.serialize_user(u)

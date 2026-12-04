@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local state & secrets
+.env
+var/
+node_modules/
+package.json
+package-lock.json
+
+# OS
+.DS_Store
