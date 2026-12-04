@@ -43,33 +43,34 @@ function usageBar(l) {
 
 const ACTION_GROUPS = [
   ["Money", [
-    ["emi_conversion", "emi-convert", "Loan Conversion"],
+    ["emi_conversion", "emi-convert", "EMI Conversion"],
     ["log_waiver", "waiver", "Fee Waiver (approval)"],
     ["emi_interest_waiver", "emi-interest-waiver", "EMI Interest Waiver (approval)"],
-    ["raise_chargeback", "chargeback", "Dispute Logging (approval)"],
+    ["raise_chargeback", "chargeback", "Raise Dispute (approval)"],
     ["surplus_withdrawal", "surplus-withdrawal", "Surplus Refund (approval)"],
     ["statement_email", "payment-link", "Send Payment Link"],
   ]],
   ["Limits", [
     ["limit_increase", "limit", "Credit Limit Increase (approval)"],
-    ["channel_controls", "channel-controls", "Channel level control & limit change"],
+    ["channel_controls", "channel-controls", "Channel Controls & Limits"],
   ]],
   ["Cards", [
     ["card_lock", "card-lock", "Temporary Card Block"],
     ["card_lock", "card-unlock", "Temporary Card Unblock (approval)"],
     ["card_block", "card-block-perm", "Permanent Card Block", true],
     ["card_replacement", "card-replace", "Card Replacement (approval)"],
-    ["card_replacement", "card-upgrade", "Upgrade"],
+    ["card_replacement", "card-upgrade", "Card Upgrade (approval)"],
+    ["channel_controls", "usage-switch", "Domestic / International Usage"],
     ["supplementary_card", "supp-card", "Supplementary Card (approval)"],
-    ["addon_card", "addon-card", "Add On Card (approval)"],
+    ["addon_card", "addon-card", "Add-On Card (approval)"],
   ]],
   ["Statements & contact", [
     ["statement_email", "statement-retrigger", "Send Statement"],
-    ["contact_update", "contact-update", "Email Address Change"],
-    ["contact_update", "address-change", "Temporary / Permanent Address Change"],
+    ["contact_update", "contact-update", "Mobile / Email Change"],
+    ["contact_update", "address-change", "Address Change"],
   ]],
   ["Account", [
-    ["collections:offer_ots", "ots", "One Time Settlement"],
+    ["collections:offer_ots", "ots", "One-Time Settlement (approval)"],
     ["account_closure", "closure", "Close Account (approval)", true],
   ]],
 ];
@@ -165,7 +166,7 @@ limitsCard = function limitsCardWB(c) {
     </div>
     <details class="unstop-expand" style="margin-top:10px"><summary>Holds (${money(holds.reduce((a, [, v]) => a + (v || 0), 0))})</summary>
       <div class="expand-body">${holds.map(([k, v]) => `<div class="list-row"><span class="k">${k}</span><span class="v">${money(v)}</span></div>`).join("")}
-      <p class="hint">Available = limit − used − holds. An EMI conversion moves used into the EMI hold until instalments bill.</p></div></details>
+      <p class="hint">Available = limit − used − holds.</p></div></details>
   </div>`;
 };
 
@@ -245,13 +246,13 @@ const c360OS = () => state.context?.balance?.total_outstanding_paise || 0;
 async function eligibilityPanel(code, amountPaise) {
   const ev = await api(`${CMS}/unhold/policy-check`, { method: "POST", body: { account_id: state.accountId, service_request_code: code, requested_amount_paise: amountPaise || null } }).catch(() => null);
   if (!ev) return { html: "", ev: null };
-  if (ev.reason_code === "POLICY_NOT_CONFIGURED") return { html: `<p class="hint full">No eligibility policy on this program; the request follows its standard workflow.</p>`, ev };
+  if (ev.reason_code === "POLICY_NOT_CONFIGURED") return { html: `<p class="hint full">No eligibility checks on this program.</p>`, ev };
   const checks = ev.gating_checks || [];
   const routing = ev.decision === "AUTO_RESOLVE" ? "Done immediately" : ev.decision === "REQUIRE_APPROVAL" ? `Needs approval from ${humanize(ev.approval_team || "the owning team")}` : "Not allowed";
   return {
     ev,
     html: `<div class="full elig-result ${ev.permitted ? "ok" : "bad"}" role="status">
-      <div class="elig-result-head"><strong>${ev.permitted ? "Eligible" : "Not eligible"}</strong> · ${esc(ev.policy?.policy_name || "")} <span class="muted">· ${esc(routing)}</span></div>
+      <div class="elig-result-head"><strong>${ev.permitted ? "Eligible" : "Not eligible"}</strong>${ev.permitted ? ` <span class="muted">· ${esc(routing)}</span>` : ""}</div>
       ${checks.length ? `<ul class="elig-list">${checks.map((k) => `<li class="${k.passed ? "pass" : "fail"}"><span aria-hidden="true">${k.passed ? "✓" : "✗"}</span> ${esc(k.label)} <span class="muted">— ${esc(k.reason)}</span></li>`).join("")}</ul>` : `<p class="hint">No checks configured.</p>`}
       ${!ev.permitted && ev.reason_code !== "GATING_CRITERIA_FAILED" ? `<p class="hint">${esc(ev.summary)}</p>` : ""}
     </div>`,
@@ -272,10 +273,10 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
   switch (action) {
     case "payment-link": {
       const dueInr = ((c.balance?.total_outstanding_paise || 0) / 100).toFixed(2);
-      return openModal("Send Payment Link", form("x-a360-payment-link", `
-        <div class="field full"><div class="hint">Sends a collection payment link to the customer's registered email address (<strong>${esc(c.customer?.email_id || "registered email")}</strong>).</div></div>
+      return showHtmlModal("Send payment link", f(`
+        <p class="hint full">Sent to ${esc(c.customer?.email || "— no e-mail on file")}.</p>
         <div class="field"><label for="pl-amt">Amount (INR)</label><input id="pl-amt" name="amount_inr" type="number" step="0.01" min="1" required value="${esc(dueInr)}" /></div>
-        <div class="field"><label for="pl-r">Reason</label><input id="pl-r" name="reason" value="Collection payment link requested by customer" /></div>`, "Send Payment Link"));
+        <div class="field"><label for="pl-r">Reason</label><input id="pl-r" name="reason" value="Customer asked for a payment link" /></div>`, "Send link"));
     }
     case "post-payment":
       return showHtmlModal("Post a payment", f(`
@@ -286,7 +287,7 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
     case "emi-convert": {
       const eligible = (state.ledger || []).filter((e) => e.direction === "D" && e.ledger_code === "PRINCIPAL" && e.due_amount_paise > 0 && !e.is_billed);
       return showHtmlModal("Convert purchases to EMI", eligible.length ? f(`
-        <p class="hint full">Pick unbilled purchases. You'll see the EMI, interest and fee before anything is booked.</p>
+        <p class="hint full">Pick unbilled purchases. You'll see the EMI and fees before booking.</p>
         <div class="field full"><label>Purchases</label><div style="display:flex;flex-direction:column;gap:4px;max-height:200px;overflow:auto">
           ${eligible.map((e) => `<label class="rbac-feat"><input type="checkbox" name="entry_ids" value="${esc(e.entry_id)}" ${preset.entryId === e.entry_id || (!preset.entryId && eligible.length === 1) ? "checked" : ""} />
             ${money(e.due_amount_paise)} · ${esc(e.merchant_name || e.narrative || "Purchase")} · ${shortDate(e.value_date)}</label>`).join("")}</div></div>
@@ -359,7 +360,7 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
       const os = c.balance.total_outstanding_paise || 0;
       const { html, ev } = await eligibilityPanel("ONE_TIME_SETTLEMENT", Math.round(os * 0.2));
       return showHtmlModal("One-time settlement", f(`<div class="full" id="ots-elig">${html}</div>
-        <p class="hint full">Outstanding ${money(os)}. The customer pays the settlement amount by the due date; the rest is waived and the account closes as settled.</p>
+        <p class="hint full">Outstanding ${money(os)}. Once the settlement is paid, the rest is waived and the account closes.</p>
         <div class="field"><label for="ots-w">Waiver (INR)</label><input id="ots-w" name="waiver" type="number" step="0.01" min="1" max="${inrInput(os)}" required value="${inrInput(Math.round(os * 0.2))}" data-os="${os}" /></div>
         <div class="field"><label>Customer pays</label><input id="ots-s" readonly value="${money(os - Math.round(os * 0.2))}" /></div>
         <div class="field"><label for="ots-d">Pay by</label><input id="ots-d" name="payment_due_date" type="date" value="${new Date(Date.now() + 15 * 864e5).toISOString().slice(0, 10)}" min="${today}" /></div>
@@ -450,7 +451,7 @@ window.addEventListener("click", async (e) => {
   const t = await outboundTask(call.dataset.callOutboundTask).catch(() => null);
   if (!t) return toast("Task not found.", "error");
   showHtmlModal(`Call ${t.customer_name} · ${humanize(t.campaign_type)}`, `<form data-form="x-outbound-call" data-task="${esc(t.task_id)}" class="form-grid">
-    <p class="hint full">${esc(t.trigger_reason)}. In this sandbox you type what the customer says; the agent answers and acts with its live policy instructions.</p>
+    <p class="hint full">${esc(t.trigger_reason)}. Type what the customer says; the agent replies and acts.</p>
     <div class="field full"><label for="oc-r">Customer says</label><textarea id="oc-r" name="customer_response" rows="3" required>${esc((SAMPLE_REPLY[t.campaign_type] || (() => ""))(t))}</textarea></div>
     <div class="full btn-row"><button class="btn" type="submit">Place call</button></div></form>`);
 }, true);
@@ -862,7 +863,7 @@ renderOperations = async function renderOperationsWB() {
   // chargebacks now live in the Disputes module
   const cbCard = Array.from(document.querySelectorAll("#ops-body .card")).find((c) => /Open Chargebacks/.test(c.querySelector("h2")?.textContent || ""));
   if (cbCard) {
-    cbCard.innerHTML = `<div class="card-head"><div><h2>Chargebacks</h2><p class="hint">Disputes are worked in their own module, with stage tracking and a timeline.</p></div>
+    cbCard.innerHTML = `<div class="card-head"><div><h2>Chargebacks</h2><p class="hint">Work disputes in the Disputes module.</p></div>
       <button class="btn btn-secondary btn-sm" data-go="disputes">Open Disputes</button></div>`;
   }
   renderOpsPendingRows();
@@ -1002,7 +1003,7 @@ async function eligibilitySection(pol) {
   }
   const html = `<section class="full elig-section" aria-labelledby="elig-h">
     <div class="elig-head"><div><h3 id="elig-h">${cat === "CAMPAIGN" ? "Who gets called & agent instructions" : cat === "SUPPORT" ? "Agent instructions" : "Eligibility & agent instructions"}</h3>
-      <p class="hint">${cat === "CAMPAIGN" ? "When the outbound agent calls, and what it is told." : "Every check the request must pass. The agent reads these as instructions the moment this version is active."}</p></div>
+      <p class="hint">${cat === "CAMPAIGN" ? "When the outbound agent calls, and what it is told." : "Checks the request must pass. Agents follow them once this version is live."}</p></div>
       <span class="badge ${pol.status === "ACTIVE" ? "ok" : "warn"}">${pol.status === "ACTIVE" ? "Live for agents" : "Goes live on approval"}</span></div>
     <div class="elig-body">
       <div class="elig-checks">${checks}
@@ -1063,7 +1064,7 @@ renderPolicies = async function renderPoliciesWB() {
   if (rulesCard) {
     const elig = await eligibilitySection(pol);
     const rest = flatRules(pol.rules).filter(([k]) => !elig.keys.some((x) => k === x || k.startsWith(`${x}.`)));
-    rulesCard.innerHTML = `<div class="card-head"><div><h2>Rules</h2><p class="hint">${canDraft ? "Edit any value and save as a new draft version. The current version stays untouched until the draft is approved." : "Read only for your role."}</p></div></div>
+    rulesCard.innerHTML = `<div class="card-head"><div><h2>Rules</h2><p class="hint">${canDraft ? "Changes save as a new draft. The live version stays until the draft is approved." : "Read only for your role."}</p></div></div>
       <form data-form="x-policy-draft" class="form-grid" data-policy-id="${esc(pol.policy_id)}">
         ${elig.html}
         ${rest.length && elig.html ? `<h3 class="full" style="margin:10px 0 0">Other rules</h3>` : ""}
@@ -1123,7 +1124,7 @@ renderPrograms = async function renderProgramsWB() {
   const items = data?.items || (data ? [data] : []);
   if (!items.length) return;
   const pct = (bp) => `${(bp / 100).toFixed(1)}%`;
-  body.insertAdjacentHTML("afterbegin", `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:16px">
+  body.insertAdjacentHTML("afterbegin", `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:16px;margin-bottom:16px">
     ${items.map((m) => `<div class="card">
       <div class="card-head"><div><h2>${esc(m.program_name)}</h2><div class="muted mono" style="font-size:11.5px">${esc(m.program_code)} · ${m.active_accounts} of ${m.accounts} accounts active</div></div>
         ${badge(m.delinquency_rate_bp > 1000 ? "WATCH" : "HEALTHY", m.delinquency_rate_bp > 1000 ? "warn" : "ok")}</div>
@@ -1242,7 +1243,7 @@ renderAdmin = async function renderAdminWB() {
     tabs.querySelectorAll(".tab").forEach((t) => t.classList.toggle("is-active", t.dataset.adminTab === "matrix"));
     const roles = state.adminRoles || []; const mods = state.adminModules || [];
     const groups = ["work", "configure", "monitor", "sandbox"];
-    host.innerHTML = tabs.outerHTML + `<div class="card"><div class="card-head"><div><h2>Permission matrix</h2><p class="hint">Modules each role can open, with the number of features granted. Hover a cell for the feature list.</p></div></div>
+    host.innerHTML = tabs.outerHTML + `<div class="card"><div class="card-head"><div><h2>Permission matrix</h2><p class="hint">Hover a cell to see the features.</p></div></div>
       <div class="table-wrap"><table class="data matrix"><thead><tr><th>Module</th>${roles.map((r) => `<th>${esc(r.role_name)}</th>`).join("")}</tr></thead>
       <tbody>${groups.map((g) => {
         const ms = mods.filter((m) => m.dashboard === g);
@@ -1334,7 +1335,7 @@ window.handleEnhanceForm = async function handleEnhanceForm(kind, data, form) {
       if (!amount) { toast("Enter an amount.", "error"); return; }
       const out = await raiseSR("PAYMENT_LINK", { amount_paise: amount, reason: data.reason || "Collection payment link" }, "Payment link sent to registered email");
       closeModal();
-      return showResult("Payment Link Sent", out);
+      return showModal("Payment link sent", out);
     }
     case "x-a360-post-payment": {
       const amount = rupeesToPaise(data.amount);

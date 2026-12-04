@@ -121,7 +121,7 @@ def list_charges(account_id: str, session: Session = Depends(db)):
     from sqlalchemy import select
     from cms.models import FinancialCharge, LatePaymentCharge
 
-    fees = [s.fee_charge(f) for f in FeeService(session).list(account_id)]
+    fees = [s.fee(f) for f in FeeService(session).list(account_id)]
     interest = [
         {**s.entry(e), "lifecycle_state": "BILLED" if e.is_billed else "ACCRUED_UNBILLED"}
         for e in session.scalars(

@@ -183,7 +183,7 @@ body[data-zone="sandbox"] .view-head h1::after {
 [aria-busy="true"] { cursor: progress; opacity: .6; }
 
 /* ---------- KPI tiles & sparklines ---------- */
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 12px; margin-bottom: 16px; }
 .kpi { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; box-shadow: var(--shadow-sm); text-align: left; color: inherit; font: inherit; }
 button.kpi, a.kpi { cursor: pointer; text-decoration: none; }
 button.kpi:hover, a.kpi:hover { border-color: var(--brand); }
@@ -313,3 +313,24 @@ label.elig-row { justify-content: flex-start; cursor: pointer; }
 fieldset.field { border: 0; padding: 0; margin: 0; }
 fieldset.field legend { font-size: 12px; font-weight: 600; color: var(--ink-soft); margin-bottom: 4px; }
 table.data.compact td, table.data.compact th { padding: 5px 8px; }
+
+/* Phones: every control is a comfortable tap target. */
+@media (max-width: 640px) {
+  .btn, .btn-sm, .dropdown-item, select, .tab, .unstop-select-trigger,
+  input:not([type="checkbox"]):not([type="radio"]), .field textarea { min-height: 44px; }
+  .icon-btn { min-width: 44px; min-height: 44px; }
+  .grid > *, .list-row > * { min-width: 0; }
+  .list-row .v { overflow-wrap: anywhere; }
+  .topbar { padding: 8px 12px; gap: 8px; }
+  .crumbs { flex: 1 1 0; }
+  .acct-stats, .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .kpis, .matrix, .rbac-features { grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr)); }
+  .topbar-right { flex: none; gap: 6px; }
+  .operator > span { display: none; }
+  .operator .unstop-select.is-compact { min-width: 0; max-width: 112px; }
+  .unstop-select.is-compact .unstop-select-trigger { min-height: 44px; }
+}
+
+.tech-details { margin-top: 12px; }
+.tech-details summary { cursor: pointer; font-size: 12px; color: var(--ink-faint); }
+.tech-details .code-block { margin-top: 8px; max-height: 280px; overflow: auto; }

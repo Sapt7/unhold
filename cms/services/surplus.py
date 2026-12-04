@@ -19,6 +19,8 @@ from cms.services.service_requests import ServiceRequestService
 
 IFSC_RE = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
 ACCOUNT_RE = re.compile(r"^\d{9,18}$")
+#: Statuses an outbound call can still be worked from.
+OPEN_TASK_STATUSES = ("QUEUED", "IN_PROGRESS", "NO_ANSWER")
 ACCOUNT_TYPES = ("SAVINGS", "CURRENT", "NRE", "NRO")
 BANKS_BY_IFSC = {
     "HDFC": "HDFC Bank", "ICIC": "ICICI Bank", "SBIN": "State Bank of India",
@@ -60,8 +62,8 @@ class SurplusRefundService:
         task = self.session.get(OutboundCampaignTask, task_id)
         if not task or task.campaign_type != "SURPLUS_REFUND":
             raise NotFound("surplus refund task not found", details={"task_id": task_id})
-        if task.status in ("BANK_DETAILS_CAPTURED", "DECLINED"):
-            raise Conflict("this task is already closed", code="TASK_CLOSED",
+        if task.status not in OPEN_TASK_STATUSES:
+            raise Conflict("This call is already closed", code="TASK_CLOSED",
                            details={"status": task.status})
         number, ifsc, acct_type = self.validate(
             account_number=account_number, ifsc_code=ifsc_code, account_type=account_type,
@@ -117,6 +119,10 @@ class SurplusRefundService:
         task = self.session.get(OutboundCampaignTask, task_id)
         if not task:
             raise NotFound("outbound task not found", details={"task_id": task_id})
+        if task.status not in OPEN_TASK_STATUSES:
+            # A captured or declined call is final; reopening it could raise a second refund.
+            raise Conflict("This call is already closed", code="TASK_CLOSED",
+                           details={"status": task.status})
         outcome = outcome.upper()
         if outcome not in ("NO_ANSWER", "DECLINED", "CALLBACK"):
             raise Conflict("outcome must be NO_ANSWER, DECLINED or CALLBACK",

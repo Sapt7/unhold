@@ -175,7 +175,12 @@ two override functions from `app.js` by assignment, and `enhance.js` calls
 * Money is **integer paise** with a `_paise` suffix, everywhere.
 * Mutations accept `Idempotency-Key` and return `operation_id`;
   `GET /operations/{id}` reads back what actually happened.
-* Errors are `{"error": {"code", "message", "details"}}` with stable codes.
+* Errors are `{"error": {"code", "message", "details"}}` with stable codes,
+  including request validation (`VALIDATION_FAILED`).
+* With `CMS_ENFORCE_RBAC=1`, every write endpoint needs a role permission listed in
+  `cms/core/permissions.py`. A new write route that is not in that table is refused,
+  and a test fails until it is added.
+* Agent tools only act on the account the call is about.
 * Permanent block codes cannot be removed by any code path.
 
 ## Layout
@@ -190,7 +195,7 @@ cms/api/             HTTP surface + serialisers
 cms/seed.py          reproducible synthetic client, programs and scenarios
 crm/api.py           service requests + support context
 crm/web/             console (index.html, app.js, workbench.js, enhance.js, styles.css, workbench.css)
-cms/tests/           262 tests: ledger, cycles, statements, limits, loans, batch, policies
+cms/tests/           275 tests: ledger, cycles, statements, limits, loans, batch, policies
 docs/                specification review, architecture, implementation notes
 ```
 

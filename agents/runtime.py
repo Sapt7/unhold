@@ -29,6 +29,7 @@ from agents.outbound import (build_collections_ots_agent, build_dispute_form_age
                              build_pre_due_reminder_agent, build_surplus_refund_agent)
 from agents.tools import (
     CURRENT_AGENT_CODE,
+    CURRENT_ACCOUNT_ID,
     CURRENT_CALLER_VERIFIED,
     CURRENT_VOICE_SESSION_ID,
     answer_customer_query,
@@ -521,6 +522,7 @@ async def run_agent_turn(
     tok_sid = CURRENT_VOICE_SESSION_ID.set(vs_id)
     tok_agent = CURRENT_AGENT_CODE.set(agent_code)
     tok_ver = CURRENT_CALLER_VERIFIED.set(bool(caller_verified))
+    tok_acc = CURRENT_ACCOUNT_ID.set(account_id)
 
     try:
         policy_brief = await asyncio.to_thread(build_program_policy_brief, account_id)
@@ -587,6 +589,7 @@ async def run_agent_turn(
         CURRENT_VOICE_SESSION_ID.reset(tok_sid)
         CURRENT_AGENT_CODE.reset(tok_agent)
         CURRENT_CALLER_VERIFIED.reset(tok_ver)
+        CURRENT_ACCOUNT_ID.reset(tok_acc)
 
 
 async def run_live_voice_session(
@@ -612,6 +615,7 @@ async def run_live_voice_session(
     tok_sid = CURRENT_VOICE_SESSION_ID.set(vs_id)
     tok_agent = CURRENT_AGENT_CODE.set(agent_code)
     tok_ver = CURRENT_CALLER_VERIFIED.set(bool(caller_verified))
+    tok_acc = CURRENT_ACCOUNT_ID.set(account_id)
 
     try:
         if not has_gemini_api_key():
@@ -727,3 +731,4 @@ async def run_live_voice_session(
         CURRENT_VOICE_SESSION_ID.reset(tok_sid)
         CURRENT_AGENT_CODE.reset(tok_agent)
         CURRENT_CALLER_VERIFIED.reset(tok_ver)
+        CURRENT_ACCOUNT_ID.reset(tok_acc)

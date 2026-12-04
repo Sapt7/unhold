@@ -37,6 +37,7 @@ ALLOWED_TRANSITIONS = {
 }
 
 from cms.domain import catalogue as cat_domain
+from cms.services.lookups import account_numbers
 
 REQUEST_TYPES = {
     "QUERY": {"BILLING_QUERY", "TRANSACTION_QUERY", "LIMIT_QUERY",
@@ -163,7 +164,7 @@ def list_requests(status: str | None = None, account_id: str | None = None,
         stmt = stmt.where(ServiceRequest.service_request_category == category)
     rows = list(session.scalars(
         stmt.order_by(ServiceRequest.created_at.desc()).limit(limit)))
-    accts = {a.account_id: a.account_number for a in session.scalars(select(Account))}
+    accts = account_numbers(session, (r.account_id for r in rows))
     items = [{**s.service_request(r), "account_number": accts.get(r.account_id)}
              for r in rows]
     if sla:

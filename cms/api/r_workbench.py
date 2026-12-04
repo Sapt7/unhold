@@ -21,6 +21,7 @@ from cms.services.collections import CollectionsService
 from cms.services.communications import CommunicationService
 from cms.services.insights import InsightService
 from cms.services.rewards import RewardService
+from cms.services.lookups import owners
 
 router = APIRouter(tags=["Workbench"])
 
@@ -304,8 +305,7 @@ def disputes_register(status: str | None = None, stage: str | None = None,
     if account_id:
         stmt = stmt.where(Dispute.account_id == account_id)
     rows = list(session.scalars(stmt.order_by(Dispute.opened_at.desc())))
-    accounts = {a.account_id: a for a in session.scalars(select(Account))}
-    customers = {c.customer_id: c for c in session.scalars(select(Customer))}
+    accounts, customers = owners(session, {d.account_id for d in rows})
     items = [_dispute_row(session, d, accounts, customers) for d in rows]
     open_items = [i for i in items if i["status"] == "OPEN"]
     return {"items": items, "count": len(items),
@@ -324,9 +324,10 @@ def dispute_detail(dispute_id: str, session: Session = Depends(db)):
     d = session.get(Dispute, dispute_id)
     if not d:
         raise NotFound("dispute not found", details={"dispute_id": dispute_id})
-    accounts = {a.account_id: a for a in session.scalars(select(Account))}
-    customers = {c.customer_id: c for c in session.scalars(select(Customer))}
-    ops = [o for o in session.scalars(select(Operation).order_by(Operation.created_at))
+    accounts, customers = owners(session, {d.account_id})
+    ops = [o for o in session.scalars(select(Operation)
+                                      .where(Operation.account_id == d.account_id)
+                                      .order_by(Operation.created_at))
            if (o.payload or {}).get("dispute_id") == dispute_id
            or (o.result or {}).get("dispute", {}).get("dispute_id") == dispute_id]
     linked = list(session.scalars(select(ServiceRequest).where(

@@ -1,0 +1,172 @@
+"""Which role permission each write endpoint needs.
+
+One table, enforced once in the auth middleware when ``CMS_ENFORCE_RBAC`` is on.
+A write route that is missing from the table is refused, so a new endpoint cannot
+ship without an authorisation decision (``test_route_permissions`` checks the
+table covers every route).
+
+Each rule lists the ``(module, feature)`` pairs that allow it; any one is enough.
+``READ`` marks POSTs that only compute or preview and change nothing.
+"""
+from __future__ import annotations
+
+import re
+
+READ: tuple = ()
+
+# (method, path relative to the API prefix, allowed (module, feature) pairs)
+_RULES: list[tuple[str, str, tuple]] = [
+    # customers and accounts
+    ("POST", "/cms/v1/relationships", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/customers", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/customers/{}/addresses", (("support", "contact_update"),)),
+    ("POST", "/cms/v1/customers/{}/ovds", (("support", "contact_update"),)),
+    ("POST", "/cms/v1/customers/{}/consents", (("support", "contact_update"),)),
+    ("POST", "/cms/v1/customers/{}/beneficiaries", (("support", "surplus_withdrawal"),)),
+    ("POST", "/cms/v1/accounts", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/accounts/{}/upi-handles", (("support", "channel_controls"),)),
+    ("PATCH", "/cms/v1/upi-handles/{}", (("support", "channel_controls"),)),
+    ("POST", "/cms/v1/accounts/{}/limits", (("support", "limit_increase"), ("support", "limit_decrease"))),
+    ("POST", "/cms/v1/accounts/{}/close", (("support", "account_closure"),)),
+    ("PATCH", "/cms/v1/accounts/{}/status", (("operations", "bank_closure"),)),
+    ("POST", "/cms/v1/accounts/{}/cards", (("support", "addon_card"), ("support", "supplementary_card"))),
+    ("POST", "/cms/v1/cards/{}/activate", (("support", "card_lock"),)),
+    ("PATCH", "/cms/v1/cards/{}/controls", (("support", "channel_controls"),)),
+    ("POST", "/cms/v1/cards/{}/replace", (("support", "card_replacement"),)),
+    ("POST", "/cms/v1/cards/{}/block", (("support", "card_block"), ("support", "card_lock"))),
+    ("POST", "/cms/v1/cards/{}/unblock", (("support", "card_block"), ("support", "card_lock"))),
+    ("POST", "/cms/v1/accounts/{}/block", (("blocks", "apply_temp_block"), ("blocks", "apply_perm_block"))),
+    ("POST", "/cms/v1/accounts/{}/unblock", (("blocks", "remove_block"),)),
+    ("POST", "/cms/v1/accounts/{}/block-codes", (("blocks", "apply_temp_block"), ("blocks", "apply_perm_block"))),
+    ("DELETE", "/cms/v1/applied-block-codes/{}", (("blocks", "remove_block"),)),
+    # access control
+    ("PUT", "/cms/v1/admin/access/{}", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/admin/roles", (("admin", "manage_access"),)),
+    ("PUT", "/cms/v1/admin/roles/{}", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/admin/teams", (("admin", "manage_access"),)),
+    ("PUT", "/cms/v1/admin/teams/{}", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/admin/users", (("admin", "manage_access"),)),
+    ("PUT", "/cms/v1/admin/users/{}", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/teams", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/teams/{}/members", (("admin", "manage_access"),)),
+    ("POST", "/cms/v1/users", (("admin", "manage_access"),)),
+    # money movement
+    ("POST", "/cms/v1/admin/operations/direct-settlement", (("operations", "create_settlement"),)),
+    ("POST", "/cms/v1/accounts/{}/authorisations", (("operations", "create_settlement"),)),
+    ("POST", "/cms/v1/authorisations/{}/settle", (("operations", "create_settlement"),)),
+    ("POST", "/cms/v1/settlements/{}/refund", (("operations", "create_settlement"),)),
+    ("POST", "/cms/v1/settlements/{}/reverse", (("operations", "create_settlement"),)),
+    ("POST", "/cms/v1/accounts/{}/surplus/payout", (("operations", "approve_nstp"),)),
+    ("POST", "/cms/v1/accounts/{}/bills/run", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/bills/mark-overdue", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/accounts/{}/repayments", (("support", "post_payment"), ("operations", "record_repayment"))),
+    ("POST", "/cms/v1/accounts/{}/allocations", (("operations", "record_repayment"),)),
+    ("POST", "/cms/v1/accounts/{}/fees", (("operations", "post_fee"),)),
+    ("POST", "/cms/v1/fees/{}/waive", (("support", "log_waiver"), ("operations", "approve_nstp"))),
+    ("POST", "/cms/v1/interest-entries/{}/waive", (("support", "emi_interest_waiver"), ("operations", "approve_nstp"))),
+    ("POST", "/cms/v1/accounts/{}/loans", (("support", "emi_conversion"),)),
+    ("POST", "/cms/v1/accounts/{}/loans/quotes", READ),
+    ("POST", "/cms/v1/accounts/{}/loans/disburse", (("support", "emi_conversion"),)),
+    ("POST", "/cms/v1/loans/{}/installments/{}/post", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/loans/{}/foreclosure-quotes", READ),
+    ("POST", "/cms/v1/foreclosures/{}/execute", (("support", "emi_conversion"), ("operations", "approve_nstp"))),
+    ("POST", "/cms/v1/loans/{}/cancel", (("support", "emi_conversion"), ("operations", "approve_nstp"))),
+    ("POST", "/cms/v1/accounts/{}/rewards/redeem", (("support", "rewards"),)),
+    # delinquency and collections
+    ("POST", "/cms/v1/accounts/{}/delinquency/run", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/delinquency/run", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/operations/ots-case", (("collections", "offer_ots"),)),
+    ("POST", "/cms/v1/accounts/{}/write-off", (("collections", "write_off"), ("operations", "bank_closure"))),
+    ("POST", "/cms/v1/collections/accounts/{}/contacts", (("collections", "log_contact"),)),
+    ("POST", "/cms/v1/collections/accounts/{}/notes", (("collections", "log_contact"),)),
+    ("POST", "/cms/v1/collections/accounts/{}/ptp", (("collections", "record_ptp"),)),
+    ("POST", "/cms/v1/collections/accounts/{}/assign", (("collections", "assign_collector"),)),
+    ("POST", "/cms/v1/collections/accounts/{}/ots", (("collections", "offer_ots"),)),
+    ("POST", "/cms/v1/collections/accounts/{}/write-off", (("collections", "write_off"),)),
+    # configuration
+    ("POST", "/cms/v1/clients", (("programs", "create_program"),)),
+    ("POST", "/cms/v1/products", (("programs", "create_program"),)),
+    ("POST", "/cms/v1/programs", (("programs", "create_program"),)),
+    ("POST", "/cms/v1/programs/{}/activate", (("programs", "activate_program"),)),
+    ("POST", "/cms/v1/programs/{}/policies", (("policies", "create_policy"),)),
+    ("POST", "/cms/v1/policies/{}/activate", (("policies", "activate_policy"),)),
+    ("POST", "/cms/v1/policies/{}/reject", (("policies", "activate_policy"),)),
+    ("POST", "/cms/v1/policies/agent-brief/preview", READ),
+    ("POST", "/cms/v1/validation/authorise-action", READ),
+    # batch and sandbox
+    ("POST", "/cms/v1/jobs/run-eod", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/jobs/run-sod", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/jobs/run-day", (("batch", "run_batch"),)),
+    ("POST", "/cms/v1/simulations", (("simulator", "run_simulator"),)),
+    ("POST", "/cms/v1/simulations/{}/accounts", (("simulator", "run_simulator"),)),
+    ("POST", "/cms/v1/simulations/{}/transactions", (("simulator", "run_simulator"),)),
+    ("POST", "/cms/v1/simulations/{}/loans", (("simulator", "run_simulator"),)),
+    ("POST", "/cms/v1/simulations/{}/advance", (("simulator", "run_simulator"),)),
+    # disputes
+    ("POST", "/cms/v1/accounts/{}/disputes", (("support", "raise_chargeback"),)),
+    ("POST", "/cms/v1/disputes/{}/provisional-credit", (("disputes", "manage_disputes"), ("operations", "manage_chargebacks"))),
+    ("POST", "/cms/v1/disputes/{}/advance", (("disputes", "manage_disputes"), ("operations", "manage_chargebacks"))),
+    ("POST", "/cms/v1/disputes/{}/resolve", (("disputes", "manage_disputes"), ("operations", "manage_chargebacks"))),
+    ("POST", "/cms/v1/disputes/{}/form", (("support", "raise_chargeback"), ("disputes", "manage_disputes"))),
+    # requests and queries
+    ("POST", "/cms/v1/accounts/{}/queries", (("support", "view_details"),)),
+    ("POST", "/cms/v1/accounts/{}/service-requests", (("support", "view_details"), ("requests", "raise_request"))),
+    ("POST", "/cms/v1/service-requests/{}/resolve", (("operations", "approve_nstp"),)),
+    ("POST", "/cms/v1/bills/{}/email", (("support", "statement_email"), ("comms", "resend_statement"))),
+    ("POST", "/crm/v1/service-requests", (("support", "view_details"), ("requests", "raise_request"))),
+    ("PATCH", "/crm/v1/service-requests/{}", (("requests", "update_request"),)),
+    ("POST", "/crm/v1/service-requests/{}/assign", (("requests", "assign_request"),)),
+    ("POST", "/crm/v1/service-requests/{}/escalate", (("requests", "escalate_request"),)),
+    ("POST", "/crm/v1/service-requests/{}/notes", (("requests", "update_request"),)),
+    ("POST", "/crm/v1/service-requests/bulk-resolve", (("operations", "bulk_approve"),)),
+    # voice agents and outbound calls
+    ("POST", "/cms/v1/unhold/policy-check", READ),
+    ("POST", "/cms/v1/unhold/chat", (("agents", "view_agents"), ("support", "view_details"))),
+    ("POST", "/cms/v1/unhold/service-requests", (("agents", "view_agents"), ("support", "view_details"))),
+    ("POST", "/cms/v1/unhold/campaigns/run", (("agents", "view_agents"),)),
+    ("POST", "/cms/v1/unhold/campaigns/tasks/{}/call", (("agents", "view_agents"),)),
+    ("POST", "/cms/v1/unhold/campaigns/tasks/{}/outcome", (("agents", "view_agents"),)),
+    ("POST", "/cms/v1/unhold/campaigns/tasks/{}/beneficiary",
+     (("support", "surplus_withdrawal"), ("agents", "view_agents"))),
+]
+
+WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _compile(path: str) -> re.Pattern:
+    parts = [re.escape(p) for p in path.split("{}")]
+    return re.compile("^" + "[^/]+".join(parts) + "/?$")
+
+
+# Literal segments win over placeholders (".../agent-brief/preview" before ".../{}/reject").
+_COMPILED = sorted(((m, _compile(p), p, allowed) for m, p, allowed in _RULES),
+                   key=lambda r: r[2].count("{}"))
+
+
+class Unmapped(LookupError):
+    """A write route with no rule: refused under RBAC."""
+
+
+def rule_for(method: str, api_path: str) -> tuple | None:
+    """The allowed pairs for a write call, or None for a read. Raises Unmapped."""
+    method = method.upper()
+    if method not in WRITE_METHODS:
+        return None
+    for m, pattern, _, allowed in _COMPILED:
+        if m == method and pattern.match(api_path):
+            return allowed
+    raise Unmapped(f"{method} {api_path}")
+
+
+def allowed(permissions: dict[str, dict], pairs: tuple) -> bool:
+    if not pairs:
+        return True
+    for module, feature in pairs:
+        mod = permissions.get(module) or {}
+        if mod.get("enabled") and (mod.get("features") or {}).get(feature):
+            return True
+    return False
+
+
+def rules() -> list[tuple[str, str, tuple]]:
+    return list(_RULES)

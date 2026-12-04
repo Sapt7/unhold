@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from cms.core import clock
 from cms.core.errors import Conflict, NotFound
 from cms.core.ids import new
-from cms.models import ChannelLimit
+from cms.models import Account, ChannelLimit
 
 CHANNELS = ("POS", "CONTACTLESS", "ONLINE", "UPI", "ATM")
 
@@ -76,6 +76,8 @@ class ChannelLimitService:
     def snapshot(self, account_id: str) -> dict:
         rows = self.list(account_id)
         if not rows:
+            if not self.session.get(Account, account_id):
+                raise NotFound("account not found", details={"account_id": account_id})
             rows = self.ensure_defaults(account_id)
         return {"account_id": account_id, "items": [
             {"channel": r.channel, "enabled": r.is_enabled,

@@ -186,17 +186,27 @@ async function api(path, options = {}) {
   if (method !== "GET" && method !== "HEAD") {
     headers["Idempotency-Key"] = options.idempotencyKey || makeIdempotencyKey();
   }
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    const error = new Error("Can't reach the server. Check your connection and try again.");
+    error.code = "NETWORK";
+    throw error;
+  }
   const text = await res.text();
   let payload = null;
   try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }
   if (!res.ok) {
-    const err = payload && payload.error
-      ? payload.error : { code: `HTTP_${res.status}`, message: (text || res.statusText).slice(0, 240) };
+    // Proxy pages and crashes are not JSON: never show their body to the user.
+    const fallback = res.status === 403 ? "Your role does not allow this action."
+      : res.status >= 500 ? "Something went wrong on the server. Try again in a moment."
+      : `The request failed (${res.status}).`;
+    const err = payload && payload.error ? payload.error : { code: `HTTP_${res.status}`, message: fallback };
     const error = new Error(err.message || "request failed");
     error.code = err.code;
     error.details = err.details;
@@ -208,9 +218,37 @@ async function api(path, options = {}) {
   return payload;
 }
 
+/* The facts an operator needs from an API result, without reading JSON. */
+function resultFacts(data) {
+  if (!data || typeof data !== "object") return [];
+  const rows = [];
+  const req = data.request || data.service_request;
+  if (req && typeof req === "object") {
+    const num = req.request_number || req.number;
+    if (num) rows.push(["Request", `#${num}`]);
+    if (req.type || req.catalogue_code) rows.push(["Type", humanize(req.type || req.catalogue_code)]);
+    if (req.status) rows.push(["Status", humanize(req.status)]);
+    if (req.resolution_reason) rows.push(["Note", req.resolution_reason]);
+  }
+  const skip = new Set(["replayed", "operation_id", "request", "service_request"]);
+  for (const [k, v] of Object.entries(data)) {
+    if (rows.length >= 8) break;
+    if (skip.has(k) || v === null || v === undefined || typeof v === "object" || k.endsWith("_id")) continue;
+    const text = k.endsWith("_paise") ? money(v) : typeof v === "boolean" ? (v ? "Yes" : "No")
+      : /^[A-Z0-9_]+$/.test(String(v)) ? humanize(String(v)) : String(v);
+    rows.push([humanize(k.replace(/_paise$/, "")), text]);
+  }
+  if (data.replayed) rows.unshift(["Note", "Already done: this was a repeat of an earlier submission"]);
+  return rows;
+}
+
 function showModal(title, data) {
+  const facts = resultFacts(data);
   $("#modal-title").textContent = title;
-  $("#modal-body").innerHTML = `<pre class="code-block">${esc(JSON.stringify(data, null, 2))}</pre>`;
+  $("#modal-body").innerHTML = (facts.length
+    ? facts.map(([k, v]) => `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("")
+    : `<p class="hint">Done.</p>`)
+    + `<details class="tech-details"><summary>Technical details</summary><pre class="code-block">${esc(JSON.stringify(data, null, 2))}</pre></details>`;
   $("#modal").hidden = false;
 }
 
@@ -520,13 +558,13 @@ function renderAccountPicker() {
       <div class="card-head">
         <div>
           <h2>${esc(c.full_name)} — Select Account by Program</h2>
-          <p class="hint">This customer relationship holds ${accounts.length} account${accounts.length === 1 ? "" : "s"}. Choose an account below to open its full 360 workspace.</p>
+          <p class="hint">${accounts.length} account${accounts.length === 1 ? "" : "s"}. Choose one to open it.</p>
         </div>
         ${badge(c.kyc_status || "ACTIVE")}
       </div>
       <div class="grid grid-2" style="gap:14px;margin-top:10px">
         ${accounts.map((a) => `
-          <div class="card" style="margin:0;border:1px solid var(--border-strong);background:var(--surface-subtle)">
+          <div class="card" style="margin:0;border:1px solid var(--line-strong);background:var(--surface-subtle)">
             <div class="card-head" style="margin-bottom:8px">
               <div>
                 <h2 style="font-size:15px">${esc(a.program_name || a.program_id)}</h2>
@@ -999,7 +1037,7 @@ async function openA360ActionModal(action) {
     state.modalWaiverFees = fees;
     const first = fees[0];
     const maxInr = first ? ((first.fee_amount_paise - (first.waived_amount_paise || 0)) / 100).toFixed(2) : "";
-    showHtmlModal("Log Fee Waiver (NSTP)", fees.length ? `
+    showHtmlModal("Log Fee Waiver", fees.length ? `
       <p class="hint" style="margin-bottom:12px">Search by Transaction / Charge ID or Fee Type. Enter an amount from INR 1 up to the remaining fee amount (cumulative waivers cannot exceed the fee).</p>
       <form data-form="a360-waiver" class="form-grid">
         <div class="field full"><label>Search Fee by Transaction / Charge ID</label>
@@ -1018,7 +1056,7 @@ async function openA360ActionModal(action) {
     state.modalEmiInterests = emiInterests;
     const first = emiInterests[0];
     const maxInr = first ? (first.transaction_amount_paise / 100).toFixed(2) : "";
-    showHtmlModal("Waive EMI Interest (NSTP)", emiInterests.length ? `
+    showHtmlModal("Waive EMI Interest", emiInterests.length ? `
       <p class="hint" style="margin-bottom:12px">Search by Transaction ID and enter a waiver amount from INR 1 up to the EMI interest amount.</p>
       <form data-form="a360-emi-waiver" class="form-grid">
         <div class="field full"><label>Search EMI Interest Transaction</label>
@@ -1034,7 +1072,7 @@ async function openA360ActionModal(action) {
       </form>` : `<p class="hint">No EMI interest postings found on this account.</p>`);
   } else if (action === "card-block-temp" || action === "card-block-perm") {
     const mode = action === "card-block-perm" ? "PERMANENT" : "TEMPORARY";
-    showHtmlModal(mode === "PERMANENT" ? "Permanent Card Block (STP)" : "Temporary Card Block (STP)", cards.length ? `
+    showHtmlModal(mode === "PERMANENT" ? "Permanent Card Block" : "Temporary Card Block", cards.length ? `
       <p class="hint" style="margin-bottom:12px">STP — executes immediately without approval. ${mode === "PERMANENT" ? "Permanent blocks are irrevocable." : "Select the card and optionally add remarks."}</p>
       <form data-form="a360-card-block" class="form-grid">
         <input type="hidden" name="mode" value="${mode}" />
@@ -1046,7 +1084,7 @@ async function openA360ActionModal(action) {
         <div class="full"><button class="btn ${mode === "PERMANENT" ? "btn-danger" : ""}" type="submit">${mode === "PERMANENT" ? "Permanently Block Card (STP)" : "Temporarily Block Card (STP)"}</button></div>
       </form>` : `<p class="hint">No cards issued on this account.</p>`);
   } else if (action === "limit") {
-    showHtmlModal("Credit Limit Increase (NSTP)", `
+    showHtmlModal("Credit Limit Increase", `
       <p class="hint" style="margin-bottom:12px">Current limit: ${money(c.limits.total_paise)}. Routed to Operations for approval.</p>
       <form data-form="a360-limit" class="form-grid">
         <div class="field"><label>Requested New Limit (INR)</label>
@@ -1055,14 +1093,14 @@ async function openA360ActionModal(action) {
         <div class="full"><button class="btn" type="submit">Submit for Approval</button></div>
       </form>`);
   } else if (action === "closure") {
-    showHtmlModal("Account Closure (NSTP)", `
+    showHtmlModal("Account Closure", `
       <p class="hint" style="margin-bottom:12px">Blockers: ${(c.closure_blockers || []).length ? c.closure_blockers.map((b) => humanize(b.code)).join(", ") : "None — ready to close"}. Routed to Operations.</p>
       <form data-form="a360-close" class="form-grid">
         <div class="field full"><label>Closure Remarks</label><input name="reason" required placeholder="Customer requested closure" /></div>
         <div class="full"><button class="btn btn-danger" type="submit">Request Account Closure</button></div>
       </form>`);
   } else if (action === "card-replace") {
-    showHtmlModal("Card Replacement (NSTP)", cards.length ? `
+    showHtmlModal("Card Replacement", cards.length ? `
       <form data-form="a360-card-replace" class="form-grid">
         <div class="field full"><label>Card to Replace</label>
           <select name="card_id">${cards.map((k) =>
@@ -1071,7 +1109,7 @@ async function openA360ActionModal(action) {
         <div class="full"><button class="btn" type="submit">Request Card Replacement</button></div>
       </form>` : `<p class="hint">No cards issued on this account.</p>`);
   } else if (action === "supp-card") {
-    showHtmlModal("Request Supplementary Card — Self (NSTP)", `
+    showHtmlModal("Request Supplementary Card — Self", `
       <p class="hint" style="margin-bottom:12px">Issued to the primary cardholder (self). Submits an NSTP request to Operations for approval.</p>
       <form data-form="a360-supp-card" class="form-grid">
         <div class="field"><label>Cardholder (Primary / Self)</label><input name="holder_name" value="${esc(c.customer.full_name)}" readonly /></div>
@@ -1081,7 +1119,7 @@ async function openA360ActionModal(action) {
         <div class="full"><button class="btn" type="submit">Submit for Approval</button></div>
       </form>`);
   } else if (action === "addon-card") {
-    showHtmlModal("Request Add-On Card — Relative (NSTP)", `
+    showHtmlModal("Request Add-On Card — Relative", `
       <p class="hint" style="margin-bottom:12px">Add-on cards are issued to an eligible relative of the primary holder. Submits an NSTP request to Operations.</p>
       <form data-form="a360-addon-card" class="form-grid">
         <div class="field"><label>Relative's Full Name</label><input name="holder_name" required placeholder="e.g. Riya Mehta" /></div>
@@ -1097,7 +1135,7 @@ async function openA360ActionModal(action) {
     const chMap = Object.fromEntries((chData.items || []).map((x) => [x.channel, x]));
     const totalLimitInr = Math.floor((c.limits?.total_paise || 0) / 100);
     const valOrCap = (ch) => Math.min(totalLimitInr, Math.floor((chMap[ch]?.daily_paise || c.limits?.total_paise || 0) / 100));
-    showHtmlModal("Channel Controls (STP)", primaryCard ? `
+    showHtmlModal("Channel Controls", primaryCard ? `
       <p class="hint" style="margin-bottom:12px">STP — toggles channel access and sets maximum channel limits immediately (capped at customer total limit: ${money(c.limits?.total_paise || 0)}).</p>
       <form data-form="a360-channel-controls" class="form-grid">
         <div class="field full"><label>Card</label>
@@ -1120,13 +1158,13 @@ async function openA360ActionModal(action) {
   } else if (action === "surplus-withdrawal") {
     const surplus = c.balance?.surplus_paise || 0;
     if (surplus <= 0) {
-      showHtmlModal("Withdraw Surplus to Bank (NSTP)", `<p class="hint">No surplus balance is currently available on this account (Surplus Balance: ${money(0)}).</p>`);
+      showHtmlModal("Withdraw Surplus to Bank", `<p class="hint">No surplus on this account.</p>`);
       return;
     }
     const benData = await api(`${CMS}/customers/${encodeURIComponent(c.customer.customer_id)}/beneficiaries`).catch(() => ({ items: [] }));
     const bens = benData.items || [];
     const hasExisting = bens.length > 0;
-    showHtmlModal("Withdraw Surplus to Bank Account (NSTP)", `
+    showHtmlModal("Withdraw Surplus to Bank Account", `
       <div class="stat" style="margin-bottom:14px">
         <div class="stat-label">Transfer Amount (Current Surplus Balance)</div>
         <div class="stat-value" style="color:var(--green)">${money(surplus)}</div>
@@ -1164,7 +1202,7 @@ async function openA360ActionModal(action) {
     state.modalChargebackDebits = authDebits;
     const first = authDebits[0];
     const maxInr = first ? (first.transaction_amount_paise / 100).toFixed(2) : "";
-    showHtmlModal("Raise Chargeback (NSTP)", authDebits.length ? `
+    showHtmlModal("Raise Chargeback", authDebits.length ? `
       <p class="hint" style="margin-bottom:12px">Search and select an authorised debit transaction first. Chargebacks can only be raised against an authorised debit.</p>
       <form data-form="a360-chargeback" class="form-grid">
         <div class="field full"><label>Search Authorised Debit Transaction</label>
@@ -1177,7 +1215,7 @@ async function openA360ActionModal(action) {
           <input name="amount" id="cb-amount-input" type="number" step="0.01" min="1" max="${maxInr}" value="${maxInr}" required /></div>
         <div class="field"><label>Remarks</label><input name="reason" required placeholder="Unauthorised / goods not received" /></div>
         <div class="full"><button class="btn" type="submit">Raise Chargeback</button></div>
-      </form>` : `<p class="hint">No authorised debit transactions available on this account to raise a chargeback against.</p>`);
+      </form>` : `<p class="hint">No purchases on this account to dispute.</p>`);
   }
 }
 
@@ -1227,7 +1265,7 @@ function renderSupport() {
           ${badge(c.account.account_status)} ${badge(c.account.account_lifecycle)}
         </div>
       </div>
-      <div class="grid grid-4" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
+      <div class="grid grid-4" style="grid-template-columns:repeat(auto-fit,minmax(min(170px, 100%), 1fr))">
         <div class="stat"><div class="stat-label">Total outstanding</div>
           <div class="stat-value">${money(bal.total_outstanding_paise)}</div>
           <div class="stat-note">Billed ${money(bal.billed_outstanding_paise)} · Unbilled ${money(bal.unbilled_outstanding_paise)}</div></div>
@@ -1312,7 +1350,7 @@ function renderCustomerProfileTab(panel, c) {
 
 function renderOverviewTab(panel, c) {
   if (!canFeature("support", "view_details")) {
-    panel.innerHTML = `<div class="card"><p class="hint">Permission required: View Details is disabled for ${esc(currentActor())}.</p></div>`;
+    panel.innerHTML = `<div class="card"><p class="hint">Your role can't view account details.</p></div>`;
     return;
   }
   panel.innerHTML = `
@@ -1399,7 +1437,6 @@ function renderDelinquencyTab(panel, c) {
       <div class="card-head">
         <div>
           <h2>Delinquency Status</h2>
-          <p class="hint">Days past due, ageing bucket, overdue exposure, and NPA classification.</p>
         </div>
         ${d ? badge(d.npa_flag ? "NPA" : (d.dpd > 0 ? "DELINQUENT" : "CURRENT")) : badge("CURRENT", "ok")}
       </div>
@@ -1585,7 +1622,7 @@ async function renderTransactionsTab(panel, c) {
       <div class="card">
         <div class="card-head">
           <h2>Authorisations</h2>
-          <span class="muted mono">${auths.length} authorisation holds · click any row for details</span>
+          <span class="muted mono">${auths.length} authorisation holds</span>
         </div>
         <div class="table-wrap"><table class="data">
           <thead><tr><th>Code</th><th>Type &amp; Channel</th><th>Txn Currency</th><th class="num">Authorised</th>
@@ -1612,7 +1649,7 @@ async function renderTransactionsTab(panel, c) {
       <div class="card">
         <div class="card-head">
           <h2>Settlements</h2>
-          <span class="muted mono">${settlements.length} posted settlements &amp; refunds · click any row for details</span>
+          <span class="muted mono">${settlements.length} settlements &amp; refunds</span>
         </div>
         <div class="table-wrap"><table class="data">
           <thead><tr><th>Code</th><th>Type</th><th>Txn Currency</th><th class="num">Txn Amount</th>
@@ -1772,10 +1809,9 @@ async function renderChannelsTab(panel, c) {
       <div class="field"><label>Daily (INR)</label>
         <input name="daily" type="number" step="0.01" value="50000" /></div>
       <div class="field full"><label>Reason</label><input name="reason" required value="customer request" /></div>
-      <div class="full"><button class="btn" type="submit">Raise one request (access + caps)</button></div>
+      <div class="full"><button class="btn" type="submit">Raise request</button></div>
     </form>
-    <div class="hint">Access and caps travel together in a single NSTP request, so a channel is never
-      switched on without its limits (or off while a stale cap remains).</div>
+    <div class="hint">Access and limits change together in one request.</div>
   </div>`;
 }
 
@@ -2379,7 +2415,7 @@ function _legacyRenderOperations() {
 
       <div class="card">
         <div class="card-head"><h2>Run billing cycle</h2></div>
-        <p class="hint">Cycle dates are configured per program. Pick one of the dates this client has published.</p>
+        <p class="hint">Pick one of the program's cycle dates.</p>
         ${(state.cycleDates || []).length ? `<form data-form="statement" class="form-grid" style="margin-top:10px">
           <div class="field full"><label>Billing cycle date</label>
             <select name="as_of">${optionList(
@@ -2647,8 +2683,8 @@ async function renderBlocks() {
           <div>
             <h2>${isRecent ? "Recently Visited Accounts — Applied Block Codes" : "Accounts — Applied Block Codes"}</h2>
             <p class="hint">${isRecent
-              ? "Accounts recently visited by the active operator, with their currently applied block codes. Click any account to manage its block codes."
-              : "No recently visited accounts yet — showing all accounts. Click any account to manage its block codes."}</p>
+              ? "Accounts you opened recently, with their block codes."
+              : "All accounts, with their block codes."}</p>
           </div>
           <span class="muted mono">${enriched.length} accounts</span>
         </div>
@@ -2720,7 +2756,7 @@ async function renderBlockDefs() {
         <div class="card-head">
           <div>
             <h2>Select Program</h2>
-            <p class="hint">Browse program-wise block code definitions, priority rules, and function restriction matrices.</p>
+            <p class="hint">Block codes and what each one restricts, by program.</p>
           </div>
           <span class="muted mono">${defs.length} block codes</span>
         </div>
@@ -2823,8 +2859,8 @@ async function renderCollections() {
           <div>
             <h2>${showingRecent ? "Recently Viewed Delinquent Accounts" : "Delinquent Accounts"}</h2>
             <p class="hint">${showingRecent
-              ? "Recently visited accounts currently past due. Click any account to inspect full delinquency & bucket ageing."
-              : "No delinquent accounts in your recent history yet — showing all delinquent accounts. Click any account to inspect full delinquency detail."}</p>
+              ? "Past-due accounts you opened recently."
+              : "All past-due accounts."}</p>
           </div>
           <span class="muted mono">${rows.length} delinquent</span>
         </div>
@@ -2877,7 +2913,7 @@ async function renderPrograms() {
           <div class="card-head">
             <div>
               <h2>Create New Program</h2>
-              <p class="hint">Draft a new credit program. A user with Checker permission must approve and activate it before use.</p>
+              <p class="hint">A checker approves the program before it goes live.</p>
             </div>
           </div>
           <form data-form="program-create" class="form-grid">
@@ -2917,7 +2953,7 @@ async function renderPrograms() {
           <div class="card-head">
             <div>
               <h2>Programs</h2>
-              <p class="hint">Click any program to inspect its configuration, attached policies, and block codes.</p>
+              <p class="hint">Open a program to see its policies and block codes.</p>
             </div>
             <div class="btn-row">
               <span class="muted mono">${state.programs.length} programs</span>
@@ -2991,7 +3027,7 @@ async function renderPrograms() {
       <div class="card" style="margin-bottom:16px">
         <div class="card-head">
           <h2>Attached Policies</h2>
-          <span class="muted mono">${policies.length} policies · click any policy for details</span>
+          <span class="muted mono">${policies.length} policies</span>
         </div>
         <div class="table-wrap"><table class="data">
           <thead><tr><th>Policy ID</th><th>Policy Name</th><th>Code</th><th>Category</th><th class="num">Version</th><th>Status</th></tr></thead>
@@ -3149,7 +3185,6 @@ function policyProgramSearchCard(selectedProg, policyCount) {
       <div class="card-head">
         <div>
           <h2>Policy Filters</h2>
-          <p class="hint">Filter by Program, Policy Setup Type (Deterministic vs. Non-Deterministic), and Policy Category.</p>
         </div>
         <span class="muted mono">${policyCount} policies</span>
       </div>
@@ -3236,7 +3271,7 @@ async function renderPolicies() {
           <div class="card-head">
             <div>
               <h2>${esc(pol.policy_name || humanize(pol.policy_code))}</h2>
-              <p class="hint">${esc(pol.description || "Immutable versioned policy attached to this program.")}</p>
+              <p class="hint">${esc(pol.description || "")}</p>
             </div>
             <span class="mono strong">#${esc(String(pol.number || "—"))}</span>
           </div>
@@ -3550,7 +3585,7 @@ async function renderPolicies() {
       <div class="card-head">
         <div>
           <h2>Policies</h2>
-          <span class="muted">Click any policy row to view details · Values are immutable once attached</span>
+          <span class="muted">Live versions are read-only</span>
         </div>
         ${canMakePolicy ? `<button class="btn btn-sm" type="button" data-policy-create-open="1">+ New Policy</button>` : ""}
       </div>
@@ -3666,7 +3701,7 @@ async function renderAgents() {
     <div class="card-head">
       <div>
         <h2>Google ADK Multi-Agent Console (Inbound &amp; Outbound)</h2>
-        <p class="hint">Test the ADK Coordinator (Query, Request &amp; Dispute Specialists) with live program-scoped policies and automatic VoiceSession/VoiceAction logging.</p>
+        <p class="hint">Talk to the inbound agents as the customer. Each chat is logged as a voice session.</p>
       </div>
       <span class="muted mono">ADK + Gemini Live WS ready</span>
     </div>
@@ -3697,9 +3732,9 @@ async function renderAgents() {
     <div class="card-head">
       <div>
         <h2>Outbound calls</h2>
-        <p class="hint">Queued from CAMPAIGN policies: pre-due reminders, collections &amp; OTS, surplus unused past its ageing threshold (bank details), and new disputes (dispute form).</p>
+        <p class="hint">Calls queued by campaign policies.</p>
       </div>
-      <button class="btn btn-sm" type="button" data-run-outbound-campaigns="1">Scan &amp; queue calls</button>
+      <button class="btn btn-sm" type="button" data-run-outbound-campaigns="1">Queue calls</button>
     </div>
     <div class="tabs" role="tablist" style="margin-bottom:8px">${[["", "All"], ["SURPLUS_REFUND", "Surplus refund"], ["DISPUTE_FORM", "Dispute form"], ["COLLECTIONS_OTS", "Collections"], ["PRE_DUE_REMINDER", "Pre-due"]].map(([k, l]) => `<button class="tab ${(state.outboundFilter || "") === k ? "is-active" : ""}" role="tab" aria-selected="${(state.outboundFilter || "") === k}" data-outbound-filter="${k}">${l} <span class="muted">${k ? tasks.filter((t) => t.campaign_type === k).length : tasks.length}</span></button>`).join("")}</div>
     <div class="table-wrap"><table class="data">
@@ -3719,17 +3754,16 @@ async function renderAgents() {
           <td><div class="btn-row">${open ? `<button class="btn btn-secondary btn-sm" type="button" data-call-outbound-task="${esc(t.task_id)}">Call now</button>${staff}
             <button class="btn btn-quiet btn-sm" type="button" data-outbound-noanswer="${esc(t.task_id)}">No answer</button>` : ""}
             ${t.voice_session_id ? `<button class="btn btn-quiet btn-sm" type="button" data-call-session="${esc(t.voice_session_id)}">Transcript</button>` : ""}</div></td>
-        </tr>`; }).join("") || `<tr><td colspan="7" class="muted">No outbound calls queued. Use "Scan &amp; queue calls" to check bills, delinquency, surplus ageing and open disputes.</td></tr>`}</tbody>
+        </tr>`; }).join("") || `<tr><td colspan="7" class="muted">No calls queued.</td></tr>`}</tbody>
     </table></div>
   </div>
 
   <div class="card" style="margin-top:16px">
     <div class="card-head">
       <div>
-        <h2>Permissible Policy Pre-Flight Lookup</h2>
-        <p class="hint">Voice agents evaluate program-level gating criteria and numeric approval slabs before attempting to log a service request.</p>
+        <h2>Check a request</h2>
+        <p class="hint">See whether a request is allowed and who approves it.</p>
       </div>
-      <span class="muted">Live Evaluation</span>
     </div>
     <form data-form="voice-policy-check" class="form-grid">
       <div class="field"><label>Account</label>
@@ -3740,17 +3774,17 @@ async function renderAgents() {
           ${srOptions.map((o) => `<option value="${o.code}">${esc(o.label)}</option>`).join("")}
         </select>
       </div>
-      <div class="field"><label>Attached Fee Policy (for Fee Waiver)</label>
+      <div class="field"><label>Fee policy (waivers only)</label>
         <select name="fee_policy_code">
           <option value="">None / Not a fee waiver</option>
           ${feePolicyOptions.map((fc) => `<option value="${fc}">${esc(humanize(fc))}</option>`).join("")}
         </select>
       </div>
-      <div class="field"><label>Requested Amount (INR, for numeric slabs)</label>
+      <div class="field"><label>Amount (₹)</label>
         <input name="amount_inr" type="number" step="0.01" min="0" placeholder="e.g. 500" value="400" />
       </div>
       <div class="full btn-row">
-        <button class="btn" type="submit">Check Permissible Policy</button>
+        <button class="btn" type="submit">Check</button>
       </div>
     </form>
     <div id="voice-policy-result" style="margin-top:14px"></div>
@@ -4070,7 +4104,7 @@ document.addEventListener("submit", async (e) => {
       }
       toast("ADK agent turn completed & logged.", "ok");
     } catch (err) {
-      if (out) out.innerHTML = `<div class="hint" style="color:var(--bad)">${esc(err.message)}</div>`;
+      if (out) out.innerHTML = `<div class="hint" style="color:var(--red)">${esc(err.message)}</div>`;
       toast(`${err.code || "ERROR"}: ${err.message}`, "error");
     }
     return;
@@ -4120,7 +4154,7 @@ document.addEventListener("submit", async (e) => {
           </div>`;
       }
     } catch (err) {
-      if (out) out.innerHTML = `<div class="hint" style="color:var(--bad)">${esc(err.message)}</div>`;
+      if (out) out.innerHTML = `<div class="hint" style="color:var(--red)">${esc(err.message)}</div>`;
       toast(`${err.code || "ERROR"}: ${err.message}`, "error");
     }
     return;
@@ -4369,7 +4403,7 @@ async function renderBatch() {
         <div class="card-head">
           <div>
             <h2>Day Types</h2>
-            <p class="hint">Click any day type to inspect the exact list and sequence of EOD and SOD jobs configured for it.</p>
+            <p class="hint">Open a day type to see its EOD and SOD jobs in order.</p>
           </div>
           <span class="muted mono">${state.schedule.length} day types</span>
         </div>
@@ -4407,7 +4441,7 @@ async function renderBatch() {
       <div class="card-head">
         <div>
           <h2>${esc(humanize(block.day_type))}</h2>
-          <p class="hint">${esc(DAY_TYPE_DESC[block.day_type] || "Configured job execution sequence.")}</p>
+          <p class="hint">${esc(DAY_TYPE_DESC[block.day_type] || "")}</p>
         </div>
       </div>
       <div class="grid grid-3" style="margin-top:8px">
@@ -5102,7 +5136,7 @@ function renderLandingRows() {
       <tr class="expand-row"><td colspan="8">
         <div class="expand-panel">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-            <strong style="font-size:13px">Accounts for ${esc(c.name)} — click any account to view details</strong>
+            <strong style="font-size:13px">Accounts for ${esc(c.name)}</strong>
             <span class="muted mono" style="font-size:11.5px">${accts.length} account${accts.length === 1 ? "" : "s"}</span>
           </div>
           <div class="expand-acct-grid">
@@ -5160,7 +5194,7 @@ async function renderLanding(searchQuery = "") {
       <div class="card-head">
         <div>
           <h2>Search Customer</h2>
-          <p class="hint">Type any name, mobile, CIF, customer ID, or account number — results match instantly as you type. Expand a row and click an account to open it.</p>
+          <p class="hint">Search by name, mobile, CIF, customer ID or account number.</p>
         </div>
       </div>
       <div class="filter-bar" style="margin:8px 0 0">
@@ -5575,7 +5609,7 @@ async function renderAdmin() {
           <div class="card-head">
             <div>
               <h2>Users</h2>
-              <p class="hint">Assign each user to either a Team or a Direct Role. Users in a team cannot have a direct role.</p>
+              <p class="hint">A user has a team or a direct role, not both.</p>
             </div>
             <button class="btn" data-admin-add-user="1">+ Add User</button>
           </div>
@@ -5608,7 +5642,7 @@ async function renderAdmin() {
             <div class="card-head">
               <div>
                 <h2>Roles</h2>
-                <p class="hint">Select a role to configure dashboard and module-wise permissions across CRM, Simulator, and Unhold.</p>
+                <p class="hint">Select a role to edit its permissions.</p>
               </div>
               <button class="btn" data-admin-add-role="1">+ Add Role</button>
             </div>
@@ -5643,7 +5677,7 @@ async function renderAdmin() {
             <div class="card-head">
               <div>
                 <h2>Role Details · ${esc(editingRole.role_name)}</h2>
-                <p class="hint">Configure permissions by Dashboard, then toggle individual modules and features inside each dashboard.</p>
+                <p class="hint">Turn modules and features on for this role.</p>
               </div>
             </div>
             <div class="form-grid" style="max-width:720px;margin-top:8px">
@@ -5700,7 +5734,7 @@ async function renderAdmin() {
           <div class="card-head">
             <div>
               <h2>Teams</h2>
-              <p class="hint">A team groups users under a single shared role. Team members cannot hold a separate direct role.</p>
+              <p class="hint">Members share the team's role.</p>
             </div>
             <button class="btn" data-admin-add-team="1">+ Add Team</button>
           </div>
@@ -6254,8 +6288,8 @@ document.addEventListener("submit", async (e) => {
         method: "POST", body: { catalogue_code: "FEE_WAIVER", description: data.reason, parameters: params },
       });
       closeModal();
-      toast("NSTP Fee Waiver routed to Operations.", "ok");
-      showModal("Fee Waiver Logged (NSTP)", out);
+      toast("Fee Waiver sent for approval.", "ok");
+      showModal("Fee Waiver Logged", out);
     } else if (kind === "a360-emi-waiver") {
       const params = { entry_id: data.entry_id, reason: data.reason };
       if (data.amount) params.amount_paise = rupeesToPaise(data.amount);
@@ -6263,8 +6297,8 @@ document.addEventListener("submit", async (e) => {
         method: "POST", body: { catalogue_code: "INTEREST_WAIVER", description: data.reason, parameters: params },
       });
       closeModal();
-      toast("NSTP EMI Interest Waiver routed to Operations.", "ok");
-      showModal("EMI Interest Waiver Logged (NSTP)", out);
+      toast("EMI Interest Waiver sent for approval.", "ok");
+      showModal("EMI Interest Waiver Logged", out);
     } else if (kind === "a360-card-block") {
       const isPerm = data.mode === "PERMANENT";
       const { confirmed } = await confirmDialog({
@@ -6284,8 +6318,8 @@ document.addEventListener("submit", async (e) => {
         },
       });
       closeModal();
-      toast("STP Card Block executed immediately.", "ok");
-      showModal("Card Block Applied (STP)", out);
+      toast("Card blocked.", "ok");
+      showModal("Card Block Applied", out);
       await refresh();
     } else if (kind === "a360-limit") {
       const out = await api(`${CMS}/accounts/${state.accountId}/service-requests`, {
@@ -6294,8 +6328,8 @@ document.addEventListener("submit", async (e) => {
           parameters: { new_allocated_limit_paise: rupeesToPaise(data.new_limit), reason: data.reason },
         },
       });
-      toast("NSTP Limit Increase routed to Operations.", "ok");
-      showModal("Limit Increase Logged (NSTP)", out);
+      toast("Limit Increase sent for approval.", "ok");
+      showModal("Limit Increase Logged", out);
     } else if (kind === "a360-close") {
       const { confirmed } = await confirmDialog({
         title: "Confirm Account Closure Request",
@@ -6311,8 +6345,8 @@ document.addEventListener("submit", async (e) => {
         },
       });
       closeModal();
-      toast("NSTP Account Closure routed to Operations.", "ok");
-      showModal("Account Closure Logged (NSTP)", out);
+      toast("Account Closure sent for approval.", "ok");
+      showModal("Account Closure Logged", out);
     } else if (kind === "a360-card-replace") {
       const out = await api(`${CMS}/accounts/${state.accountId}/service-requests`, {
         method: "POST", body: {
@@ -6321,8 +6355,8 @@ document.addEventListener("submit", async (e) => {
         },
       });
       closeModal();
-      toast("NSTP Card Replacement routed to Operations.", "ok");
-      showModal("Card Replacement Logged (NSTP)", out);
+      toast("Card Replacement sent for approval.", "ok");
+      showModal("Card Replacement Logged", out);
     } else if (kind === "a360-supp-card") {
       const out = await api(`${CMS}/accounts/${state.accountId}/service-requests`, {
         method: "POST", body: {
@@ -6334,8 +6368,8 @@ document.addEventListener("submit", async (e) => {
         },
       });
       closeModal();
-      toast("NSTP Supplementary Card (Self) routed to Operations.", "ok");
-      showModal("Supplementary Card Logged (NSTP)", out);
+      toast("Supplementary Card (Self) sent for approval.", "ok");
+      showModal("Supplementary Card Logged", out);
     } else if (kind === "a360-addon-card") {
       const out = await api(`${CMS}/accounts/${state.accountId}/service-requests`, {
         method: "POST", body: {
@@ -6349,8 +6383,8 @@ document.addEventListener("submit", async (e) => {
         },
       });
       closeModal();
-      toast("NSTP Add-On Card (Relative) routed to Operations.", "ok");
-      showModal("Add-On Card Logged (NSTP)", out);
+      toast("Add-On Card (Relative) sent for approval.", "ok");
+      showModal("Add-On Card Logged", out);
     } else if (kind === "a360-channel-controls") {
       const controls = {
         domestic_ecom: form.querySelector('[name="domestic_ecom"]').checked,
@@ -6371,8 +6405,8 @@ document.addEventListener("submit", async (e) => {
         },
       });
       closeModal();
-      toast("STP Channel Controls applied immediately.", "ok");
-      showModal("Channel Controls Applied (STP)", out);
+      toast("Channel controls updated.", "ok");
+      showModal("Channel Controls Applied", out);
       await refresh();
     } else if (kind === "a360-surplus-withdrawal") {
       const amountPaise = Number(data.amount_paise || 0);
@@ -6417,8 +6451,8 @@ document.addEventListener("submit", async (e) => {
         },
       });
       closeModal();
-      toast("NSTP Surplus Withdrawal routed to Operations.", "ok");
-      showModal("Surplus Withdrawal Logged (NSTP)", out);
+      toast("Surplus Withdrawal sent for approval.", "ok");
+      showModal("Surplus Withdrawal Logged", out);
     } else if (kind === "a360-chargeback") {
       const out = await api(`${CMS}/accounts/${state.accountId}/service-requests`, {
         method: "POST", body: {
@@ -6430,8 +6464,8 @@ document.addEventListener("submit", async (e) => {
           },
         },
       });
-      toast("NSTP Chargeback routed to Operations.", "ok");
-      showModal("Chargeback Logged (NSTP)", out);
+      toast("Chargeback sent for approval.", "ok");
+      showModal("Chargeback Logged", out);
     } else if (kind === "ops-direct-settlement") {
       const { confirmed } = await confirmDialog({
         title: "Confirm Direct Settlement",

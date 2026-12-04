@@ -29,6 +29,28 @@ CURRENT_AGENT_CODE: contextvars.ContextVar[str] = contextvars.ContextVar(
 CURRENT_CALLER_VERIFIED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "CURRENT_CALLER_VERIFIED", default=False
 )
+#: The account this call is about. Tools refuse any other: the model chooses the
+#: arguments, so a caller must not be able to talk it onto someone else's account.
+CURRENT_ACCOUNT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "CURRENT_ACCOUNT_ID", default=None
+)
+
+
+def _other_account(account_id: str | None) -> dict[str, Any] | None:
+    current = CURRENT_ACCOUNT_ID.get()
+    if current and account_id != current:
+        return {"ok": False, "error": "ACCOUNT_MISMATCH",
+                "message": f"This call is about account {current} only."}
+    return None
+
+
+def _other_task(task_id: str) -> dict[str, Any] | None:
+    if not CURRENT_ACCOUNT_ID.get():
+        return None
+    owner = DEFAULT_GATEWAY.task_account(task_id)
+    if owner is None:
+        return {"ok": False, "error": "TASK_NOT_FOUND", "message": "No such outbound call."}
+    return _other_account(owner)
 
 POLICY_GOVERNED_SR_CODES = {
     "FEE_WAIVER",
@@ -64,6 +86,9 @@ def _parse_json_params(raw: str) -> tuple[dict[str, Any] | None, dict[str, Any] 
 
 def get_account_overview(account_id: str) -> dict[str, Any]:
     """Retrieve Account 360 summary including balances, limits, cards, and delinquency."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
     try:
         view = DEFAULT_GATEWAY.get_account_view(account_id)
         acc = view.get("account")
@@ -130,6 +155,9 @@ def answer_customer_query(
     parameters_json: str = "",
 ) -> dict[str, Any]:
     """Answer any Core CMS customer query and auto-log it as a QUERY service request."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
     params, err = _parse_json_params(parameters_json)
     if err:
         return err
@@ -159,6 +187,9 @@ def list_waivable_transactions(
     """Search and list parent fee/charge transactions (fee_charge_id) and EMI interest
     ledger entries (entry_id) on the account so waiver requests can be logged strictly
     against their exact parent transaction ID."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
     try:
         res = DEFAULT_GATEWAY.list_waivable_transactions(
             account_id,
@@ -177,6 +208,9 @@ def check_permissible_policy(
     fee_charge_id: str = "",
 ) -> dict[str, Any]:
     """Pre-flight lookup of the program's permissible policy for a service request."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
     try:
         res = DEFAULT_GATEWAY.evaluate_sr_policy(
             account_id,
@@ -199,6 +233,9 @@ def log_service_request(
     parameters_json: str = "",
 ) -> dict[str, Any]:
     """Create a service request after enforcing permissible policies & caller verification."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
     sr_code = service_request_code.upper()
     params, err = _parse_json_params(parameters_json)
     if err:
@@ -348,6 +385,9 @@ def log_complaint_or_dispute(
     amount_paise: int = 0,
 ) -> dict[str, Any]:
     """Log a customer complaint or dispute."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
     code = complaint_code.upper()
     params: dict[str, Any] = {"reason": reason[:1000]}
     if entry_id:
@@ -392,6 +432,9 @@ def record_promise_to_pay(
     summary: str,
 ) -> dict[str, Any]:
     """Record a customer's Promise-to-Pay (PTP) date & amount on an outbound campaign task."""
+    denied = _other_task(task_id)
+    if denied:
+        return denied
     try:
         ptp_dt = date.fromisoformat(ptp_date_iso)
         res = DEFAULT_GATEWAY.record_ptp(
@@ -441,6 +484,9 @@ def capture_beneficiary_bank_details(
     Validates the account number (9-18 digits) and IFSC (e.g. HDFC0001234), stores a
     masked beneficiary and logs a SURPLUS_WITHDRAWAL request for team approval.
     """
+    denied = _other_task(task_id)
+    if denied:
+        return denied
     try:
         res = DEFAULT_GATEWAY.capture_beneficiary(
             task_id, account_holder_name=account_holder_name, bank_name=bank_name,
@@ -474,6 +520,9 @@ def submit_dispute_form(
     DUPLICATE_CHARGE, AMOUNT_MISMATCH, UNAUTHORISED, CANCELLED_NOT_REFUNDED,
     DEFECTIVE_GOODS, OTHER.
     """
+    denied = _other_task(task_id)
+    if denied:
+        return denied
     try:
         contact_date = date.fromisoformat(merchant_contact_date_iso) if merchant_contact_date_iso else None
         res = DEFAULT_GATEWAY.submit_dispute_form(

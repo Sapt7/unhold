@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from cms.api import serializers as s
-from cms.api.deps import actor, db
+from cms.api.deps import db
 from cms.core.errors import Conflict, NotFound, PolicyDenied
 from cms.core.ids import new
 from cms.core.security import require_feature

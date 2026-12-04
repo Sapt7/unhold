@@ -17,6 +17,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -86,15 +87,44 @@ async def _auth_middleware(request, call_next):
     """
     path = request.scope.get("path", "")
     if path.startswith("/api"):
-        from cms.core.security import authenticate
+        from cms.core import security
 
         try:
-            authenticate(x_actor=request.headers.get("X-Actor"),
-                         x_actor_signature=request.headers.get("X-Actor-Signature"))
+            actor = security.authenticate(
+                x_actor=request.headers.get("X-Actor"),
+                x_actor_signature=request.headers.get("X-Actor-Signature"))
+            if security.settings.enforce_rbac:
+                _authorise(request.method, path, actor)
         except ApiError as exc:
             # Exception handlers do not run for middleware, so answer here.
             return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
     return await call_next(request)
+
+
+def _authorise(method: str, path: str, actor: str) -> None:
+    """Every write needs a role permission from cms.core.permissions."""
+    from cms.core import permissions as perms
+    from cms.core.db import SessionLocal
+    from cms.core.security import Forbidden, permissions_for
+
+    try:
+        pairs = perms.rule_for(method, path[len("/api"):])
+    except perms.Unmapped:
+        logger.warning("no permission rule for %s %s; refusing", method, path)
+        raise Forbidden("This action is not available to any role yet",
+                        details={"method": method, "path": path}) from None
+    if not pairs:
+        return
+    session = SessionLocal()
+    try:
+        granted = permissions_for(session, actor)
+        session.commit()
+    finally:
+        session.close()
+    if not perms.allowed(granted, pairs):
+        raise Forbidden("Your role does not allow this action",
+                        details={"actor": actor,
+                                 "needs_any_of": [f"{m}.{f}" for m, f in pairs]})
 
 
 async def _alias_middleware(request, call_next):
@@ -152,6 +182,20 @@ app.add_middleware(
 @app.exception_handler(ApiError)
 async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Malformed input gets the same error shape as every other refusal."""
+    fields = []
+    for err in exc.errors():
+        loc = [str(p) for p in err.get("loc", ()) if p not in ("body", "query", "path")]
+        fields.append({"field": ".".join(loc) or "body", "message": err.get("msg", "invalid")})
+    first = fields[0] if fields else {"field": "body", "message": "invalid request"}
+    message = (f"{first['field'].replace('_', ' ')}: {first['message']}"
+               if first["field"] != "body" else "The request body is missing or not valid JSON")
+    return JSONResponse(status_code=422, content={"error": {
+        "code": "VALIDATION_FAILED", "message": message, "details": {"fields": fields}}})
 
 
 @app.get("/health", tags=["Operations"], summary="Liveness and build info")

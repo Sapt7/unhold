@@ -40,6 +40,7 @@ class CmsGateway(Protocol):
         reference_id: str | None, description: str, amount_paise: int = 0
     ) -> None: ...
     def mark_session_escalated(self, session_id: str | None, reason: str) -> None: ...
+    def task_account(self, task_id: str) -> str | None: ...
 
 
 class InProcessCmsGateway:
@@ -177,6 +178,13 @@ class InProcessCmsGateway:
                     acted_at=datetime.now(timezone.utc),
                 )
             )
+
+    def task_account(self, task_id: str) -> str | None:
+        from cms.models import OutboundCampaignTask
+
+        with session_scope() as session:
+            task = session.get(OutboundCampaignTask, task_id)
+            return task.account_id if task else None
 
     def capture_beneficiary(self, task_id: str, *, account_holder_name: str, bank_name: str,
                             account_number: str, ifsc_code: str, account_type: str,

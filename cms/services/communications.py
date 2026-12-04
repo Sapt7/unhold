@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from cms.core.errors import NotFound
 from cms.core.ids import new
 from cms.models import Account, Bill, CommunicationLog, Customer, Program
+from cms.services.lookups import account_numbers
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -92,7 +93,7 @@ class CommunicationService:
             stmt = stmt.where(CommunicationLog.delivery_status == status)
         rows = list(self.session.scalars(
             stmt.order_by(CommunicationLog.created_at.desc()).limit(limit)))
-        numbers = {a.account_id: a.account_number for a in self.session.scalars(select(Account))}
+        numbers = account_numbers(self.session, (r.account_id for r in rows))
         items = [self.to_dict(r, numbers=numbers) for r in rows]
         if q:
             needle = q.lower()

@@ -13,7 +13,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from cms.models import Account, Customer, Operation
+from cms.models import Operation
+from cms.services.lookups import owners
 
 #: Operation type prefix/name -> audit group shown in the console.
 GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -48,11 +49,11 @@ class AuditService:
     def __init__(self, session: Session):
         self.session = session
 
-    def _numbers(self) -> tuple[dict[str, Any], dict[str, str]]:
-        accounts = list(self.session.scalars(select(Account)))
-        customers = {c.customer_id: c.customer_full_name for c in self.session.scalars(select(Customer))}
-        return ({a.account_id: a.account_number for a in accounts},
-                {a.account_id: customers.get(a.customer_id, "") for a in accounts})
+    def _numbers(self, rows) -> tuple[dict[str, Any], dict[str, str]]:
+        accounts, customers = owners(self.session, (r.account_id for r in rows))
+        return ({k: a.account_number for k, a in accounts.items()},
+                {k: getattr(customers.get(a.customer_id), "customer_full_name", "")
+                 for k, a in accounts.items()})
 
     def to_dict(self, op: Operation, numbers: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
         return {"operation_id": op.operation_id, "operation_type": op.operation_type,
@@ -83,7 +84,7 @@ class AuditService:
                 date_to + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
         rows = list(self.session.scalars(
             stmt.order_by(Operation.created_at.desc()).limit(max(limit * 3, limit))))
-        numbers, names = self._numbers()
+        numbers, names = self._numbers(rows)
         items = [self.to_dict(r, numbers, names) for r in rows]
         if group:
             items = [i for i in items if i["group"] == group]

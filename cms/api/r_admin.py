@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -11,10 +11,11 @@ from sqlalchemy.orm import Session
 from cms.api import serializers as s
 from cms.api.deps import db, idempotency_key, run_operation
 from cms.core.security import require_module
-from cms.models import Account, Customer, Dispute, Program
+from cms.models import Account, Dispute, Program
 from cms.services.authorisations import AuthorisationService, SettlementService
 from cms.services.ledger import LedgerService
 from cms.services.rbac import DASHBOARDS, MODULES, RbacService
+from cms.services.lookups import account_numbers, customers_by_id
 
 router = APIRouter(prefix="/admin", tags=["Admin & Operations"])
 
@@ -245,9 +246,12 @@ def update_user(access_user_id: str, payload: UserUpdateAdmin,
 
 # ---- Client-wide Operations Helpers (with numeric aliases) ----------------
 @router.get("/accounts", summary="Client-wide account directory for Operations")
-def list_all_accounts(session: Session = Depends(db)):
-    accounts = list(session.scalars(select(Account).order_by(Account.created_at.desc())))
-    customers = {c.customer_id: c for c in session.scalars(select(Customer))}
+def list_all_accounts(limit: int = Query(default=500, ge=1, le=2000),
+                      session: Session = Depends(db)):
+    # Balances are computed per row, so the directory is bounded.
+    accounts = list(session.scalars(select(Account).order_by(Account.created_at.desc())
+                                    .limit(limit)))
+    customers = customers_by_id(session, (a.customer_id for a in accounts))
     programs = {p.program_id: p for p in session.scalars(select(Program))}
     ledger = LedgerService(session)
     items = []
@@ -278,7 +282,7 @@ def list_all_disputes(status: str | None = None, session: Session = Depends(db))
     if status:
         stmt = stmt.where(Dispute.dispute_status == status)
     rows = list(session.scalars(stmt.order_by(Dispute.opened_at.desc()).limit(100)))
-    accts = {a.account_id: a.account_number for a in session.scalars(select(Account))}
+    accts = account_numbers(session, (d.account_id for d in rows))
     return {
         "items": [{**s.dispute(d), "dispute_number": d.dispute_number,
                    "account_number": accts.get(d.account_id)} for d in rows],

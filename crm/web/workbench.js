@@ -1080,7 +1080,7 @@ function disputeFormCard(data, open) {
   }
   if (!open) return "";
   return `<div class="card" style="margin-bottom:16px"><div class="card-head"><div><h2>Dispute form</h2>
-    <p class="hint">${task ? `Outbound call ${esc(humanize(task.status).toLowerCase())}${task.attempts ? ` · ${task.attempts} attempt(s)` : ""}. The dispute agent collects the form on the call.` : "No form call queued for this program."}</p></div>${badge("PENDING", "warn")}</div>
+    <p class="hint">${task ? `Outbound call ${esc(humanize(task.status).toLowerCase())}${task.attempts ? ` · ${task.attempts} attempt(s)` : ""}.` : "No form call queued for this program."}</p></div>${badge("PENDING", "warn")}</div>
     <div class="btn-row">${task && ["QUEUED", "IN_PROGRESS", "NO_ANSWER"].includes(task.status) ? `<button class="btn btn-sm" data-call-outbound-task="${esc(task.task_id)}">Call customer now</button>` : ""}
       <button class="btn btn-secondary btn-sm" data-outbound-form="${esc(data.dispute.dispute_id)}">Fill form manually</button></div></div>`;
 }

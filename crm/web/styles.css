@@ -177,9 +177,9 @@ h3 { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacin
 .card-head h2 { margin: 0; }
 
 .grid { display: grid; gap: 16px; }
-.grid-2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
-.grid-3 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
-.grid-4 { grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); }
+.grid-3 { grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); }
+.grid-4 { grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr)); }
 .split { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; align-items: start; }
 
 /* ---------- stats ---------- */
@@ -276,7 +276,7 @@ table.data th.num, table.data td.num { text-align: right; font-family: var(--mon
 
 .queue-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
 
-.matrix { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px; }
+.matrix { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(175px, 100%), 1fr)); gap: 8px; }
 .matrix-cell {
   display: flex; justify-content: space-between; align-items: center;
   padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
@@ -301,7 +301,7 @@ table.data th.num, table.data td.num { text-align: right; font-family: var(--mon
 .switch input { accent-color: var(--brand); width: 16px; height: 16px; cursor: pointer; }
 .rbac-module { border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); padding: 14px 16px; }
 .rbac-module.is-off { opacity: .62; background: var(--surface-subtle); }
-.rbac-features { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.rbac-features { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(195px, 100%), 1fr)); gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
 .rbac-feat { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 5px 8px; border-radius: var(--radius-sm); background: var(--surface-subtle); border: 1px solid var(--line); cursor: pointer; }
 .rbac-feat input { accent-color: var(--brand); margin: 0; }
 .nav-item[hidden] { display: none !important; }
@@ -370,7 +370,7 @@ table.data th.num, table.data td.num { text-align: right; font-family: var(--mon
 
 /* Account 360 drill-down affordances */
 .row-link { cursor: pointer; }
-.row-link:hover td { background: var(--surface-2, #f6f4ef); }
+.row-link:hover td { background: var(--surface-subtle); }
 .card-head .btn-sm { vertical-align: middle; }
 
 /* Detail screens: label above value, so long ids never collide with the label */
@@ -384,7 +384,7 @@ table.data th.num, table.data td.num { text-align: right; font-family: var(--mon
   font-size: 10px;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--muted, #8a8577);
+  color: var(--ink-faint);
   margin-bottom: 2px;
 }
 #account-panel .list-row .v {
@@ -408,7 +408,7 @@ table.data th.num, table.data td.num { text-align: right; font-family: var(--mon
   font-size: 10px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--muted, #8a8577);
+  color: var(--ink-faint);
   flex: none;
 }
 .recent-chip {
@@ -423,9 +423,9 @@ table.data th.num, table.data td.num { text-align: right; font-family: var(--mon
   cursor: pointer;
   white-space: nowrap;
 }
-.recent-chip:hover { background: var(--surface-2, #f6f4ef); }
+.recent-chip:hover { background: var(--surface-subtle); }
 .recent-chip .rc-num { font-family: var(--mono, ui-monospace); font-weight: 600; }
-.recent-chip .rc-name { color: var(--muted, #8a8577); }
+.recent-chip .rc-name { color: var(--ink-faint); }
 
 /* Dashboard switcher */
 .dash-switch {
@@ -449,7 +449,7 @@ table.data th.num, table.data td.num { text-align: right; font-family: var(--mon
   opacity: 0.7;
 }
 .dash-btn.is-active { background: rgba(255, 255, 255, 0.16); opacity: 1; font-weight: 600; }
-code.rules { font-size: 11px; color: var(--muted, #8a8577); }
+code.rules { font-size: 11px; color: var(--ink-faint); }
 
 /* Label/value tiles & rows — crisp spacing everywhere */
 .kv {
@@ -587,7 +587,7 @@ tr.expand-row td {
 }
 .expand-acct-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 12px;
 }
 .expand-acct-card {
@@ -680,7 +680,7 @@ tr.expand-row td {
   gap: 8px;
   padding: 8px 12px;
   min-height: 38px;
-  background: var(--surface, #fff);
+  background: var(--paper);
   color: var(--ink, #111827);
   border: 1px solid var(--line-strong, #d1d5db);
   border-radius: var(--radius, 8px);
@@ -726,7 +726,7 @@ tr.expand-row td {
   left: 0;
   right: 0;
   min-width: 220px;
-  background: var(--surface, #fff);
+  background: var(--paper);
   border: 1px solid var(--line-strong, #d1d5db);
   border-radius: 10px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, .16);
@@ -754,7 +754,7 @@ tr.expand-row td {
   font: inherit;
   font-size: 12.5px;
   color: var(--ink, #111827);
-  background: var(--surface, #fff);
+  background: var(--paper);
   border: 1px solid var(--line-strong, #d1d5db);
   border-radius: 6px;
 }
@@ -795,7 +795,7 @@ tr.expand-row td {
 .unstop-select-hint {
   padding: 6px 10px;
   font-size: 11px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   border-top: 1px solid var(--line, #e5e7eb);
   background: var(--paper, #f9fafb);
 }

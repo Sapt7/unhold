@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from cms.api import serializers as s
 from cms.api.deps import actor, db, idempotency_key, run_operation
-from cms.core.errors import ApiError, NotFound, PolicyDenied
+from cms.core.errors import ApiError, Conflict, NotFound, PolicyDenied, ValidationFailed
 from cms.core.ids import new
 from cms.core.security import authenticate
 from cms.models import (Customer, OutboundCampaignTask, VoiceAction, VoiceAgent, VoiceSession,
@@ -400,10 +400,26 @@ class OutboundTaskCallRequest(BaseModel):
     customer_response: str | None = Field(default=None, max_length=2000)
 
 
+def _check_call_scope(session: Session, account_id: str, task_id: str | None) -> None:
+    """The account must exist, and an outbound task must belong to it."""
+    from cms.models import Account
+
+    if not session.get(Account, account_id):
+        raise NotFound("account not found", details={"account_id": account_id})
+    if task_id:
+        task = session.get(OutboundCampaignTask, task_id)
+        if not task or task.account_id != account_id:
+            raise NotFound("outbound call not found for this account",
+                           details={"task_id": task_id, "account_id": account_id})
+
+
 @router.post("/chat", summary="Run a multi-turn Google ADK agent turn")
-async def adk_chat(payload: AgentChatRequest, actor_name: str = Depends(actor)):
+async def adk_chat(payload: AgentChatRequest, actor_name: str = Depends(actor),
+                   session: Session = Depends(db)):
     from agents.runtime import run_agent_turn
 
+    _check_call_scope(session, payload.account_id, payload.task_id)
+    session.close()  # the agent turn opens its own sessions
     return await run_agent_turn(
         payload.account_id,
         payload.message,
@@ -432,6 +448,16 @@ async def adk_live_voice(
     except ApiError:
         await websocket.close(code=4401)
         return
+    from cms.core.db import SessionLocal
+
+    session = SessionLocal()
+    try:
+        _check_call_scope(session, account_id, task_id)
+    except ApiError:
+        await websocket.close(code=4404)
+        return
+    finally:
+        session.close()
 
     await run_live_voice_session(
         websocket, account_id, session_id=session_id, mode=mode, task_id=task_id
@@ -491,32 +517,21 @@ async def call_outbound_task(
     task = session.get(OutboundCampaignTask, task_id)
     if not task:
         raise NotFound("outbound campaign task not found", details={"task_id": task_id})
-    from cms.models import Customer
-    cust = session.get(Customer, task.customer_id)
-    sample = {
-        "SURPLUS_REFUND": (
-            f"Yes please refund it. Name is {cust.customer_full_name if cust else 'Account Holder'}, "
-            "bank is HDFC Bank, account 50100234567891, IFSC HDFC0001234, savings account."),
-        "DISPUTE_FORM": (
-            "The order was never delivered and the merchant cancelled it but did not refund me. "
-            "I contacted the merchant by email. The card is with me."),
-    }.get(task.campaign_type)
-    default_msg = (
-        payload.customer_response
-        or sample
-        or (
-            f"Customer answered outbound {task.campaign_type} call. "
-            + (
-                f"I am facing hardship and want a One Time Settlement waiver of INR {max(1000, int(task.amount_due_paise * 0.25) // 100)}."
-                if task.ots_eligible
-                else f"I will pay INR {max(500, task.amount_due_paise // 100)} in 3 days (promise to pay)."
-            )
+    if task.status not in ("QUEUED", "IN_PROGRESS", "NO_ANSWER"):
+        raise Conflict("This call is already closed", code="TASK_CLOSED",
+                       details={"status": task.status})
+    if task.campaign_type in ("SURPLUS_REFUND", "DISPUTE_FORM") and not payload.customer_response:
+        # These calls capture what the customer says; never invent it.
+        raise ValidationFailed("Enter what the customer said on the call",
+                               code="RESPONSE_REQUIRED")
+    default_msg = payload.customer_response or (
+        f"Customer answered outbound {task.campaign_type} call. "
+        + (
+            f"I am facing hardship and want a One Time Settlement waiver of INR {max(1000, int(task.amount_due_paise * 0.25) // 100)}."
+            if task.ots_eligible
+            else f"I will pay INR {max(500, task.amount_due_paise // 100)} in 3 days (promise to pay)."
         )
     )
-    if task.status not in ("QUEUED", "IN_PROGRESS", "NO_ANSWER"):
-        from cms.core.errors import Conflict
-        raise Conflict("this outbound task is already closed", code="TASK_CLOSED",
-                       details={"status": task.status})
     result = await run_agent_turn(
         task.account_id,
         default_msg,

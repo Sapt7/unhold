@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from cms.core import clock
@@ -222,7 +222,8 @@ class CampaignService:
         rows = list(self.session.execute(
             select(LedgerEntry.value_date, LedgerEntry.entry_direction,
                    LedgerEntry.transaction_amount_paise)
-            .where(LedgerEntry.account_id == account_id, LedgerEntry.ledger_code == "SURPLUS")
+            .where(LedgerEntry.account_id == account_id, LedgerEntry.ledger_code == "SURPLUS",
+                   LedgerEntry.value_date <= today)
             .order_by(LedgerEntry.value_date, LedgerEntry.posted_at)))
         balance, since = 0, None
         for value_date, direction, amount in rows:
@@ -251,8 +252,17 @@ class CampaignService:
             min_age = int(rules.get("min_surplus_age_days") or 7)
             min_amt = int(rules.get("min_surplus_paise") or 0)
             max_attempts = int(rules.get("max_attempts") or 3)
+            # One grouped query finds the accounts in surplus; only those are aged.
+            signed = case((LedgerEntry.entry_direction == "C", LedgerEntry.transaction_amount_paise),
+                          else_=-LedgerEntry.transaction_amount_paise)
+            in_surplus = (select(LedgerEntry.account_id)
+                          .where(LedgerEntry.ledger_code == "SURPLUS",
+                                 LedgerEntry.value_date <= today)
+                          .group_by(LedgerEntry.account_id)
+                          .having(func.sum(signed) >= max(min_amt, 1)))
             stmt = select(Account).where(Account.program_id == prog.program_id,
-                                         Account.account_status == "ACTIVE")
+                                         Account.account_status == "ACTIVE",
+                                         Account.account_id.in_(in_surplus))
             if account_ids is not None:
                 stmt = stmt.where(Account.account_id.in_(account_ids))
             accounts = self.session.scalars(stmt)
