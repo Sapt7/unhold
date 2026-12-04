@@ -834,7 +834,7 @@ class ServiceRequestService:
             loan = loans.convert(request.account_id, quote_id=quote_id,
                                  consent_ref=request.service_request_id)
             return {"executed": "LOAN_CONVERSION", "loan_id": loan.loan_id,
-                    "principal_paise": loan.principal_amount_paise,
+                    "principal_paise": loan.principal_paise,
                     "emi_paise": loan.emi_amount_paise}
         if code == "LOAN_FORECLOSURE" and params.get("loan_id"):
             from cms.services.loans import LoanService
@@ -967,10 +967,18 @@ class ServiceRequestService:
             action = str(params.get("action") or "BLOCK").upper()
             bcs = BlockCodeService(self.session)
             if action == "UNBLOCK":
-                bcs.remove_account_block(request.account_id, reason=reason, actor=actor_user_id)
+                for bc in bcs.active_codes(request.account_id):
+                    bcs.remove(bc.applied_block_code_id, reason=reason, actor=actor_user_id)
                 return {"executed": "ACCOUNT_BLOCK_UNBLOCK", "action": "UNBLOCK"}
-            bcs.apply_account_block(request.account_id, "ACCOUNT_TEMP_BLOCK", reason=reason, actor=actor_user_id)
-            return {"executed": "ACCOUNT_BLOCK_UNBLOCK", "action": "BLOCK"}
+            applied = bcs.apply(
+                account_id=request.account_id,
+                alias="ACCOUNT_TEMP_BLOCK",
+                reason=reason,
+                actor=actor_user_id,
+                level="ACCOUNT",
+            )
+            return {"executed": "ACCOUNT_BLOCK_UNBLOCK", "action": "BLOCK",
+                    "applied_block_code_id": applied.applied_block_code_id}
         if code in ("TEMP_CARD_BLOCK_UNBLOCK", "PERM_CARD_BLOCK_UNBLOCK") and params.get("card_id"):
             from cms.services.blockcodes import BlockCodeService
 
@@ -979,11 +987,22 @@ class ServiceRequestService:
             if action == "UNBLOCK":
                 if code == "PERM_CARD_BLOCK_UNBLOCK":
                     raise Conflict("permanently blocked cards cannot be unblocked", code="PERM_BLOCK_IRREVERSIBLE")
-                bcs.remove_card_block(params["card_id"], reason=reason, actor=actor_user_id)
+                for bc in bcs.active_codes(request.account_id):
+                    if bc.card_id == params["card_id"]:
+                        bcs.remove(bc.applied_block_code_id, reason=reason, actor=actor_user_id)
                 return {"executed": code, "action": "UNBLOCK", "card_id": params["card_id"]}
             alias = "CARD_PERM_BLOCK" if code == "PERM_CARD_BLOCK_UNBLOCK" else "CARD_TEMP_BLOCK"
-            bcs.apply_card_block(params["card_id"], alias, reason=reason, actor=actor_user_id)
-            return {"executed": code, "action": "BLOCK", "card_id": params["card_id"]}
+            applied = bcs.apply(
+                account_id=request.account_id,
+                alias=alias,
+                reason=reason,
+                actor=actor_user_id,
+                level="CARD",
+                card_id=params["card_id"],
+                allow_permanent=(code == "PERM_CARD_BLOCK_UNBLOCK"),
+            )
+            return {"executed": code, "action": "BLOCK", "card_id": params["card_id"],
+                    "applied_block_code_id": applied.applied_block_code_id}
         if code == "DISPUTE_LOGGING" and params.get("entry_id"):
             from cms.services.disputes import DisputeService
 
