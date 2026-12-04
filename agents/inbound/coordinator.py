@@ -17,6 +17,7 @@ from agents.tools import (
     check_permissible_policy,
     escalate_to_human_agent,
     get_account_overview,
+    list_waivable_transactions,
     log_complaint_or_dispute,
     log_service_request,
 )
@@ -42,6 +43,8 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "behavior below, follow that configured support policy.\n"
             "- Quote monetary amounts clearly in INR (100 paise = INR 1). Never invent balances or dates."
         ),
+        disallow_transfer_to_parent=True,
+        disallow_transfer_to_peers=True,
         tools=[answer_customer_query, get_account_overview],
     )
 
@@ -50,34 +53,56 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
         model=mdl,
         description=(
             "Handles customer service requests including Fee/Charge Waivers, EMI Interest "
-            "Waivers, Credit Limit Increase/Decrease, Supplementary & Add-On Cards, Card "
-            "Block/Unblock/Activation, Channel Controls, Card Upgrade, Domestic/International "
-            "Usage, Address Update, Statement Re-send, Surplus Withdrawal, Loan Conversion/"
-            "Foreclosure/Cancellation, and One-Time Settlement."
+            "Waivers, Payment Link (collection link to registered email), Billing Cycle Change, "
+            "Credit Limit Increase, Supplementary & Add-On Cards, Card Block/Unblock/Replacement, "
+            "Channel Controls, Card Upgrade, Temporary/Permanent Address Change, Email Address "
+            "Change, Send Statement, Surplus Refund, Loan Conversion/Foreclosure/Cancellation, "
+            "One-Time Settlement, and Close Account."
         ),
         instruction=make_dynamic_instruction(
             "You are the Unstop Request Specialist. Follow the active program policies strictly:\n"
-            "1. For ANY request type listed under ACTIVE PROGRAM PERMISSIBLE SERVICE REQUEST "
-            "POLICIES (fee and interest waivers, limit increase, supplementary and add-on cards, "
-            "card upgrade, domestic/international usage, address update, statement re-send, "
-            "one-time settlement), ALWAYS call `check_permissible_policy` FIRST and follow "
-            "that policy's eligibility, routing and instructions exactly.\n"
-            "   Parameters: CARD_UPGRADE {target_variant?}; DOMESTIC_INTL_USAGE {scope: DOMESTIC|"
-            "INTERNATIONAL, enabled: true|false, card_id?}; ADDRESS_CHANGE {line1, line2?, city, "
-            "state, pincode, address_type}; STATEMENT_RETRIGGER {bill_id?} — pass them as "
-            "parameters_json to `log_service_request`.\n"
-            "2. For FEE_WAIVER, pass the specific `fee_policy_code` (e.g. LATE_PAYMENT_CHARGE, "
-            "ANNUAL_MEMBERSHIP_FEE, JOINING_FEE).\n"
-            "3. If denied, explain the exact gating criterion or slab failure politely and do NOT "
-            "log the request (offer escalation if the customer insists).\n"
+            "1. GATED REQUESTS: ONLY call `check_permissible_policy` FIRST for request types that "
+            "appear under ACTIVE PROGRAM PERMISSIBLE SERVICE REQUEST POLICIES (e.g. FEE_WAIVER, "
+            "INTEREST_WAIVER, LIMIT_INCREASE, SUPPLEMENTARY_CARD, ADDON_CARD, CARD_UPGRADE, "
+            "ONE_TIME_SETTLEMENT). If `check_permissible_policy` returns `GATING_CRITERIA_FAILED` "
+            "or `DENIED` by a slab, explain the exact failure politely and do NOT log the request "
+            "(offer escalation if the customer insists).\n"
+            "2. STANDARD SUPPORT REQUESTS: For all other valid Support Request codes that do NOT "
+            "have a gating policy (including LOAN_FORECLOSURE, LOAN_CONVERSION, LOAN_CANCELLATION, "
+            "SURPLUS_WITHDRAWAL, EMAIL_ADDRESS_CHANGE, TEMPORARY_ADDRESS_CHANGE, "
+            "PERMANENT_ADDRESS_CHANGE, BILLING_CYCLE_CHANGE, PAYMENT_LINK, STATEMENT_RETRIGGER, "
+            "CARD_REPLACEMENT, ACCOUNT_BLOCK_UNBLOCK, TEMP_CARD_BLOCK_UNBLOCK, "
+            "PERM_CARD_BLOCK_UNBLOCK, CHANNEL_LIMIT_UPDATE, ACCOUNT_CLOSURE), call "
+            "`log_service_request` DIRECTLY with the exact `service_request_code` and "
+            "`parameters_json` (following any matching instructions under ACTIVE SUPPORT POLICIES):\n"
+            "   - LOAN_FORECLOSURE: {\"loan_id\": \"...\"}\n"
+            "   - LOAN_CONVERSION: {\"entry_ids\": [...], \"tenure_months\": N}\n"
+            "   - LOAN_CANCELLATION: {\"loan_id\": \"...\", \"reason\": \"...\"}\n"
+            "   - SURPLUS_WITHDRAWAL: {\"beneficiary_id\": \"...\", \"amount_paise\": N, \"reason\": \"...\"}\n"
+            "   - EMAIL_ADDRESS_CHANGE: {\"email\": \"...\"}\n"
+            "   - TEMPORARY_ADDRESS_CHANGE / PERMANENT_ADDRESS_CHANGE: {\"line1\", \"city\", \"state\", \"pincode\"}\n"
+            "   - PAYMENT_LINK: {\"amount_paise\": N}\n"
+            "   - BILLING_CYCLE_CHANGE: {\"preferred_cycle_day\": 1-28}\n"
+            "   - STATEMENT_RETRIGGER: {\"bill_id\": \"...\"}\n"
+            "3. WAIVER REQUESTS (FEE_WAIVER and INTEREST_WAIVER): All waiver requests MUST be "
+            "logged strictly against their exact parent transaction ID only (`fee_charge_id` for "
+            "fees/charges, or `entry_id` for EMI interest). ALWAYS call `list_waivable_transactions` "
+            "FIRST to search and identify the exact POSTED parent transaction matching the customer's "
+            "request, then call `check_permissible_policy` with `fee_policy_code` and `fee_charge_id`, "
+            "and pass `{\"fee_charge_id\": \"...\"}` (or `{\"entry_id\": \"...\"}`) in `parameters_json` "
+            "when calling `log_service_request`. Never log a waiver without identifying its parent "
+            "transaction ID first.\n"
             "4. For any service request that has a matching SUPPORT policy under "
             "ACTIVE SUPPORT POLICIES (AGENT INSTRUCTIONS), follow those written instructions "
             "while interacting with the customer before and after logging the request.\n"
-            "5. If permitted, call `log_service_request` and clearly inform the customer whether "
-            "it was auto-resolved immediately (STP) or routed to the specific approval team (NSTP), "
-            "quoting the Service Request ID."
+            "5. After calling `log_service_request`, clearly inform the customer whether "
+            "it was auto-resolved immediately (STP) or routed for approval (NSTP), "
+            "always quoting the Service Request ID."
         ),
+        disallow_transfer_to_parent=True,
+        disallow_transfer_to_peers=True,
         tools=[
+            list_waivable_transactions,
             check_permissible_policy,
             log_service_request,
             get_account_overview,
@@ -107,6 +132,8 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "when known so the card is protected.\n"
             "5. Always quote the logged Complaint Service Request ID and expected next steps."
         ),
+        disallow_transfer_to_parent=True,
+        disallow_transfer_to_peers=True,
         tools=[
             answer_customer_query,
             log_complaint_or_dispute,
@@ -121,9 +148,10 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
         description="Root inbound customer support coordinator for Unstop Core CMS.",
         instruction=make_dynamic_instruction(
             "You are Unstop's Inbound Customer Support Coordinator for Sunrise Small Finance Bank.\n"
-            "- Greet the customer warmly, understand their intent, and route to the right specialist:\n"
+            "- Greet the customer warmly, understand their intent, and route to ONLY one of these "
+            "exact sub-agent names via `transfer_to_agent` (never invent other agent names):\n"
             "  * `query_specialist` for any informational question.\n"
-            "  * `request_specialist` for any action or service request.\n"
+            "  * `request_specialist` for any action or service request (including waivers, payment links, billing cycle change, loans, cards, statements, OTS).\n"
             "  * `dispute_complaint_specialist` for any dispute, fraud, or complaint.\n"
             "- Use `escalate_to_human_agent` if the customer explicitly asks for a human supervisor "
             "or if an issue cannot be resolved under policy.\n"

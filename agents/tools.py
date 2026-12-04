@@ -66,16 +66,59 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
     """Retrieve Account 360 summary including balances, limits, cards, and delinquency."""
     try:
         view = DEFAULT_GATEWAY.get_account_view(account_id)
+        acc = view.get("account")
+        status = acc.get("account_status") if isinstance(acc, dict) else getattr(acc, "account_status", None)
+        lifecycle = acc.get("account_lifecycle") if isinstance(acc, dict) else getattr(acc, "account_lifecycle", None)
+        bal = view.get("balance")
+        if bal is not None and not isinstance(bal, dict):
+            bal = {
+                "total_outstanding_paise": getattr(bal, "total_outstanding_paise", 0),
+                "billed_outstanding_paise": getattr(bal, "billed_outstanding_paise", 0),
+                "unbilled_outstanding_paise": getattr(bal, "unbilled_outstanding_paise", 0),
+                "surplus_paise": getattr(bal, "surplus_paise", 0),
+            }
+        delinq = view.get("delinquency")
+        if delinq is not None and not isinstance(delinq, dict):
+            delinq = {
+                "dpd": getattr(delinq, "dpd", 0),
+                "bucket": getattr(delinq, "bucket", "CURRENT"),
+                "overdue_amount_paise": getattr(delinq, "overdue_amount_paise", 0),
+            }
+        cards_raw = view.get("cards") or []
+        cards = [
+            c if isinstance(c, dict) else {
+                "card_id": getattr(c, "card_id", None),
+                "last_four": getattr(c, "card_last_four_digits", None),
+                "status": getattr(c, "card_status", None),
+                "category": getattr(c, "card_category", None),
+                "network": getattr(c, "card_network", None),
+            }
+            for c in cards_raw
+        ]
+        loans_raw = view.get("loans") or []
+        loans = [
+            ln if isinstance(ln, dict) else {
+                "loan_id": getattr(ln, "loan_id", None),
+                "status": getattr(ln, "loan_status", None),
+                "principal_paise": getattr(ln, "principal_paise", 0),
+                "tenure_months": getattr(ln, "tenure_months", 0),
+            }
+            for ln in loans_raw
+        ]
         return {
             "ok": True,
             "account_id": account_id,
-            "status": view.get("account", {}).get("account_status"),
-            "lifecycle": view.get("account", {}).get("account_lifecycle"),
-            "balance": view.get("balance"),
-            "limits": view.get("limits"),
-            "delinquency": view.get("delinquency"),
-            "cards": view.get("cards"),
-            "block_codes": view.get("block_codes"),
+            "status": status,
+            "lifecycle": lifecycle,
+            "balance": bal,
+            "limits": view.get("limits") if isinstance(view.get("limits"), dict) else {},
+            "delinquency": delinq,
+            "cards": cards,
+            "loans": loans,
+            "block_codes": [
+                b if isinstance(b, dict) else {"alias": getattr(b, "block_code_alias_name", None)}
+                for b in (view.get("block_codes") or [])
+            ],
         }
     except ApiError as exc:
         return {"ok": False, "error": exc.code, "message": exc.message}
@@ -109,11 +152,29 @@ def answer_customer_query(
         return {"ok": False, "error": exc.code, "message": exc.message}
 
 
+def list_waivable_transactions(
+    account_id: str,
+    fee_type: str = "",
+) -> dict[str, Any]:
+    """Search and list parent fee/charge transactions (fee_charge_id) and EMI interest
+    ledger entries (entry_id) on the account so waiver requests can be logged strictly
+    against their exact parent transaction ID."""
+    try:
+        res = DEFAULT_GATEWAY.list_waivable_transactions(
+            account_id,
+            fee_type=fee_type.upper() if fee_type else None,
+        )
+        return {"ok": True, **res}
+    except ApiError as exc:
+        return {"ok": False, "error": exc.code, "message": exc.message}
+
+
 def check_permissible_policy(
     account_id: str,
     service_request_code: str,
     fee_policy_code: str = "",
     requested_amount_paise: int = 0,
+    fee_charge_id: str = "",
 ) -> dict[str, Any]:
     """Pre-flight lookup of the program's permissible policy for a service request."""
     try:
@@ -121,7 +182,7 @@ def check_permissible_policy(
             account_id,
             service_request_code.upper(),
             fee_policy_code=fee_policy_code.upper() if fee_policy_code else None,
-            fee_charge_id=None,
+            fee_charge_id=fee_charge_id or None,
             requested_amount_paise=requested_amount_paise if requested_amount_paise > 0 else None,
         )
         return {"ok": True, **res}
@@ -153,6 +214,64 @@ def log_service_request(
             params.setdefault("requested_limit_paise", int(requested_amount_paise))
         elif sr_code == "ONE_TIME_SETTLEMENT":
             params.setdefault("waiver_amount_paise", int(requested_amount_paise))
+
+    # Waiver requests MUST be logged strictly against their verified parent transaction ID
+    if sr_code == "FEE_WAIVER":
+        fc_id = str(params.get("fee_charge_id") or "").strip()
+        if not fc_id:
+            return {
+                "ok": False,
+                "logged": False,
+                "error": "PARENT_TRANSACTION_REQUIRED",
+                "message": (
+                    "FEE_WAIVER must be logged against its exact parent fee_charge_id. "
+                    "Call list_waivable_transactions first to identify the POSTED fee_charge_id "
+                    "and pass {\"fee_charge_id\": \"...\"} in parameters_json."
+                ),
+            }
+        txns = DEFAULT_GATEWAY.list_waivable_transactions(account_id)
+        match = next((f for f in txns.get("fee_charges", []) if f["fee_charge_id"] == fc_id), None)
+        if not match:
+            return {
+                "ok": False,
+                "logged": False,
+                "error": "INVALID_PARENT_TRANSACTION",
+                "message": f"fee_charge_id {fc_id!r} was not found on account {account_id}.",
+            }
+        if match["status"] != "POSTED":
+            return {
+                "ok": False,
+                "logged": False,
+                "error": "FEE_ALREADY_WAIVED_OR_INELIGIBLE",
+                "message": f"fee_charge_id {fc_id!r} has status {match['status']!r} and cannot be waived.",
+            }
+        if not fee_policy_code:
+            fee_policy_code = match["fee_type"]
+            params.setdefault("fee_policy_code", match["fee_type"])
+        if requested_amount_paise <= 0:
+            requested_amount_paise = int(match["fee_amount_paise"])
+            params.setdefault("amount_paise", requested_amount_paise)
+    elif sr_code in ("INTEREST_WAIVER", "EMI_INTEREST_WAIVER"):
+        entry_id = str(params.get("entry_id") or "").strip()
+        if not entry_id:
+            return {
+                "ok": False,
+                "logged": False,
+                "error": "PARENT_TRANSACTION_REQUIRED",
+                "message": (
+                    "INTEREST_WAIVER must be logged against its exact parent EMI interest entry_id. "
+                    "Call list_waivable_transactions first to identify the entry_id "
+                    "and pass {\"entry_id\": \"...\"} in parameters_json."
+                ),
+            }
+        txns = DEFAULT_GATEWAY.list_waivable_transactions(account_id)
+        if not any(e["entry_id"] == entry_id for e in txns.get("emi_interest_entries", [])):
+            return {
+                "ok": False,
+                "logged": False,
+                "error": "INVALID_PARENT_TRANSACTION",
+                "message": f"EMI interest entry_id {entry_id!r} was not found on account {account_id}.",
+            }
 
     # Optional step-up verification for sensitive PII/closure/payout mutations.
     if (_verification_required() and sr_code in SENSITIVE_SR_CODES

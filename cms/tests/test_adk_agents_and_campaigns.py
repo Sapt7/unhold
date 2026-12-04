@@ -232,40 +232,67 @@ def test_support_vs_deterministic_policies_and_filters(client, session, account)
     acc = account["account"]
     session.commit()
 
-    # 1. Filter by SUPPORT setup type
-    r_sup = client.get(f"/api/cms/v1/policies?program_id={acc.program_id}&policy_setup_type=SUPPORT")
+    # 1. Filter by NON_DETERMINISTIC (SUPPORT) setup type: SUPPORT, WAIVER, FORECLOSURE, CANCELLATION
+    r_sup = client.get(f"/api/cms/v1/policies?program_id={acc.program_id}&policy_setup_type=NON_DETERMINISTIC")
     assert r_sup.status_code == 200
     sup_items = r_sup.json()["items"]
     assert len(sup_items) >= 4
-    assert all(p["policy_category"] == "SUPPORT" for p in sup_items)
+    assert all(p["policy_category"] in ("SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION") for p in sup_items)
     codes = {p["policy_code"] for p in sup_items}
     assert "SUPPORT_BASE_QUERY" in codes
     assert "SUPPORT_BASE_COMPLAINT" in codes
 
-    # 2. Filter by DETERMINISTIC setup type
+    # 2. Filter by DETERMINISTIC setup type: includes LOAN, FEE, BILL, BILLING_CYCLE, REPAYMENT, DELINQUENCY
+    #    and excludes SERVICE_REQUEST, CAMPAIGN, REWARDS, LIMIT, WAIVER, FORECLOSURE, CANCELLATION
     r_det = client.get(f"/api/cms/v1/policies?program_id={acc.program_id}&policy_setup_type=DETERMINISTIC")
     assert r_det.status_code == 200
     det_items = r_det.json()["items"]
-    assert len(det_items) >= 10
-    assert all(p["policy_category"] != "SUPPORT" for p in det_items)
+    assert len(det_items) >= 5
+    det_cats = {p["policy_category"] for p in det_items}
+    assert det_cats <= {"FEE", "LOAN", "BILL", "BILLING_CYCLE", "REPAYMENT", "DELINQUENCY"}
+    assert "LOAN" in det_cats
 
-    # 3. Support Policy without tagged_deterministic_policy_code is rejected (422)
+    # 2b. ui_only=true excludes SERVICE_REQUEST, CAMPAIGN, REWARDS, LIMIT completely
+    r_ui = client.get(f"/api/cms/v1/policies?program_id={acc.program_id}&ui_only=true")
+    assert r_ui.status_code == 200
+    ui_cats = {p["policy_category"] for p in r_ui.json()["items"]}
+    assert ui_cats.isdisjoint({"SERVICE_REQUEST", "CAMPAIGN", "REWARDS", "LIMIT"})
+
+    # 3. Parent-policy-dependent Support Policy (e.g. FEE_WAIVER, LOAN_CONVERSION) without parent policy -> 422
     r_bad = client.post(
         f"/api/cms/v1/programs/{acc.program_id}/policies",
         json={
             "policy_code": "SUPPORT_NO_TAG",
             "policy_category": "SUPPORT",
-            "policy_name": "Invalid Untagged Support Policy",
+            "policy_name": "Invalid Untagged Loan Conversion Policy",
             "rules": {
-                "policy_setup_type": "SUPPORT",
-                "applies_to_category": "COMPLAINT",
-                "catalogue_code": "BUREAU_DISPUTE",
-                "agent_instructions": "Missing deterministic tag.",
+                "policy_setup_type": "NON_DETERMINISTIC",
+                "applies_to_category": "SUPPORT",
+                "catalogue_code": "LOAN_CONVERSION",
+                "agent_instructions": "Missing parent deterministic loan policy.",
             },
         },
         headers={"X-Actor": "product.maker"},
     )
     assert r_bad.status_code == 422
+
+    # 3b. Standalone Non-Deterministic policy (e.g. CARD_REPLACEMENT) succeeds without parent deterministic policy
+    r_standalone = client.post(
+        f"/api/cms/v1/programs/{acc.program_id}/policies",
+        json={
+            "policy_code": "SUPPORT_CARD_REPLACEMENT_STANDALONE",
+            "policy_category": "SUPPORT",
+            "policy_name": "Support Policy: Card Replacement",
+            "rules": {
+                "policy_setup_type": "NON_DETERMINISTIC",
+                "applies_to_category": "SUPPORT",
+                "catalogue_code": "CARD_REPLACEMENT",
+                "agent_instructions": "Confirm delivery address and log CARD_REPLACEMENT.",
+            },
+        },
+        headers={"X-Actor": "product.maker"},
+    )
+    assert r_standalone.status_code == 201
 
     # 4. Create Support Policy tagged to existing deterministic policy -> DRAFT (NOT accessible to agents yet!)
     r_create = client.post(

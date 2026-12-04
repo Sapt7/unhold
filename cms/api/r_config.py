@@ -145,32 +145,38 @@ def create_policy(program_id: str, payload: PolicyCreate, session: Session = Dep
 
     rules_payload = dict(payload.rules)
     if payload.policy_category == "SUPPORT":
-        applies = str(rules_payload.get("applies_to_category") or "").upper()
-        if applies not in ("QUERIES", "QUERY"):
-            det_id = str(rules_payload.get("tagged_deterministic_policy_id") or "").strip()
-            det_code = str(rules_payload.get("tagged_deterministic_policy_code") or "").strip()
+        from cms.domain.catalogue import PARENT_POLICY_REQUIRED_CODES
+
+        cat_code = str(rules_payload.get("catalogue_code") or "").strip().upper()
+        det_id = str(rules_payload.get("tagged_deterministic_policy_id") or "").strip()
+        det_code = str(rules_payload.get("tagged_deterministic_policy_code") or "").strip()
+        needs_parent = cat_code in PARENT_POLICY_REQUIRED_CODES
+        if needs_parent or det_id or det_code:
             det_pol = None
             if det_id:
                 cand = session.get(Policy, det_id)
-                if cand and cand.program_id == program_id and cand.policy_category != "SUPPORT":
+                if cand and cand.program_id == program_id and cand.policy_category in DETERMINISTIC_POLICY_CATEGORIES:
                     det_pol = cand
             if not det_pol and det_code:
                 det_pol = session.scalar(
                     select(Policy).where(
                         Policy.program_id == program_id,
                         Policy.policy_code == det_code,
-                        Policy.policy_category != "SUPPORT",
+                        Policy.policy_category.in_(DETERMINISTIC_POLICY_CATEGORIES),
                     ).order_by(Policy.policy_version.desc())
                 )
             if not det_pol:
                 raise NotFound(
-                    f"tagged deterministic policy {det_id or det_code!r} does not exist on this program",
+                    f"parent deterministic policy {det_id or det_code!r} does not exist on this program",
                     details={"program_id": program_id,
                              "tagged_deterministic_policy_id": det_id,
                              "tagged_deterministic_policy_code": det_code},
                 )
             rules_payload["tagged_deterministic_policy_id"] = det_pol.policy_id
             rules_payload["tagged_deterministic_policy_code"] = det_pol.policy_code
+        else:
+            rules_payload.pop("tagged_deterministic_policy_id", None)
+            rules_payload.pop("tagged_deterministic_policy_code", None)
 
     latest = session.scalar(
         select(Policy).where(Policy.program_id == program_id,
@@ -194,11 +200,32 @@ def create_policy(program_id: str, payload: PolicyCreate, session: Session = Dep
     return s.policy(policy)
 
 
+DETERMINISTIC_POLICY_CATEGORIES = (
+    "FEE", "LOAN", "BILL", "BILLING_CYCLE", "REPAYMENT", "DELINQUENCY",
+)
+NON_DETERMINISTIC_POLICY_CATEGORIES = (
+    "SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION",
+)
+EXCLUDED_UI_POLICY_CATEGORIES = (
+    "SERVICE_REQUEST", "CAMPAIGN", "REWARDS", "LIMIT",
+)
+
+
+def _policy_setup_type(policy_category: str) -> str | None:
+    cat = (policy_category or "").upper()
+    if cat in NON_DETERMINISTIC_POLICY_CATEGORIES:
+        return "NON_DETERMINISTIC"
+    if cat in DETERMINISTIC_POLICY_CATEGORIES:
+        return "DETERMINISTIC"
+    return None
+
+
 @router.get("/policies", summary="List policies across programs with optional program and type filters")
 def list_all_policies(
     program_id: str | None = None,
     category: str | None = None,
-    policy_setup_type: str | None = None,  # DETERMINISTIC | SUPPORT
+    policy_setup_type: str | None = None,  # DETERMINISTIC | NON_DETERMINISTIC
+    ui_only: bool = False,
     session: Session = Depends(db),
 ):
     stmt = select(Policy)
@@ -206,12 +233,14 @@ def list_all_policies(
         stmt = stmt.where(Policy.program_id == program_id)
     if category:
         stmt = stmt.where(Policy.policy_category == category.upper())
+    if ui_only:
+        stmt = stmt.where(Policy.policy_category.not_in(EXCLUDED_UI_POLICY_CATEGORIES))
     if policy_setup_type:
         st = policy_setup_type.upper()
         if st in ("SUPPORT", "NON_DETERMINISTIC"):
-            stmt = stmt.where(Policy.policy_category == "SUPPORT")
+            stmt = stmt.where(Policy.policy_category.in_(NON_DETERMINISTIC_POLICY_CATEGORIES))
         elif st == "DETERMINISTIC":
-            stmt = stmt.where(Policy.policy_category != "SUPPORT")
+            stmt = stmt.where(Policy.policy_category.in_(DETERMINISTIC_POLICY_CATEGORIES))
     rows = list(session.scalars(stmt.order_by(
         Policy.program_id, Policy.policy_category, Policy.policy_code, Policy.policy_version.desc()
     )))
@@ -219,7 +248,11 @@ def list_all_policies(
     items = []
     for p in rows:
         d = s.policy(p)
-        d["policy_setup_type"] = "SUPPORT" if p.policy_category == "SUPPORT" else "DETERMINISTIC"
+        d["policy_setup_type"] = _policy_setup_type(p.policy_category)
+        if p.policy_category in ("WAIVER", "FORECLOSURE", "CANCELLATION"):
+            d["non_deterministic_subtype"] = "SUPPORT"
+        elif p.policy_category == "SUPPORT":
+            d["non_deterministic_subtype"] = str((p.rules or {}).get("applies_to_category") or "SUPPORT").upper()
         prog = progs.get(p.program_id)
         d["program_name"] = prog.program_name if prog else p.program_id
         d["programme_code"] = prog.programme_code if prog else ""
@@ -232,17 +265,20 @@ def list_policies(
     program_id: str,
     category: str | None = None,
     policy_setup_type: str | None = None,
+    ui_only: bool = False,
     session: Session = Depends(db),
 ):
     stmt = select(Policy).where(Policy.program_id == program_id)
     if category:
         stmt = stmt.where(Policy.policy_category == category.upper())
+    if ui_only:
+        stmt = stmt.where(Policy.policy_category.not_in(EXCLUDED_UI_POLICY_CATEGORIES))
     if policy_setup_type:
         st = policy_setup_type.upper()
         if st in ("SUPPORT", "NON_DETERMINISTIC"):
-            stmt = stmt.where(Policy.policy_category == "SUPPORT")
+            stmt = stmt.where(Policy.policy_category.in_(NON_DETERMINISTIC_POLICY_CATEGORIES))
         elif st == "DETERMINISTIC":
-            stmt = stmt.where(Policy.policy_category != "SUPPORT")
+            stmt = stmt.where(Policy.policy_category.in_(DETERMINISTIC_POLICY_CATEGORIES))
     rows = list(session.scalars(stmt.order_by(Policy.policy_category,
                                               Policy.policy_code,
                                               Policy.policy_version.desc())))
@@ -250,7 +286,11 @@ def list_policies(
     items = []
     for p in rows:
         d = s.policy(p)
-        d["policy_setup_type"] = "SUPPORT" if p.policy_category == "SUPPORT" else "DETERMINISTIC"
+        d["policy_setup_type"] = _policy_setup_type(p.policy_category)
+        if p.policy_category in ("WAIVER", "FORECLOSURE", "CANCELLATION"):
+            d["non_deterministic_subtype"] = "SUPPORT"
+        elif p.policy_category == "SUPPORT":
+            d["non_deterministic_subtype"] = str((p.rules or {}).get("applies_to_category") or "SUPPORT").upper()
         d["program_name"] = prog.program_name if prog else program_id
         d["programme_code"] = prog.programme_code if prog else ""
         items.append(d)

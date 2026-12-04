@@ -3,6 +3,9 @@ import tempfile
 
 os.environ["CMS_DATABASE_URL"] = f"sqlite:///{tempfile.mkdtemp()}/test.db"
 os.environ["CMS_ENV"] = "test"
+# Prevent unit tests from hitting live Gemini APIs via local .env
+os.environ["GEMINI_API_KEY"] = ""
+os.environ["GOOGLE_API_KEY"] = ""
 
 import pytest  # noqa: E402
 

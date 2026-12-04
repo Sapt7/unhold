@@ -550,10 +550,15 @@ async def run_agent_turn(
                         "outbound_task_brief": task_brief,
                     },
                 )
+            from google.adk.agents.run_config import RunConfig
+
             content = types.Content(role="user", parts=[types.Part(text=message)])
             chunks: list[str] = []
             async for event in runner.run_async(
-                user_id=account_id, session_id=vs_id, new_message=content
+                user_id=account_id,
+                session_id=vs_id,
+                new_message=content,
+                run_config=RunConfig(max_llm_calls=12),
             ):
                 if event.content and event.content.parts:
                     for part in event.content.parts:

@@ -775,8 +775,11 @@ document.addEventListener("click", async (e) => {
     e.stopPropagation();
     const src = (state.policies || []).find((x) => x.policy_id === copyPol.dataset.policyCopy);
     if (src) {
-      const isSup = (src.policy_setup_type === "SUPPORT" || src.policy_setup_type === "NON_DETERMINISTIC" || src.policy_category === "SUPPORT");
-      const rawApplies = String(src.rules?.applies_to_category || "SUPPORT").toUpperCase();
+      const isSup = (src.policy_setup_type === "SUPPORT" || src.policy_setup_type === "NON_DETERMINISTIC" || ["SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION"].includes(src.policy_category));
+      const catToCode = { WAIVER: "FEE_WAIVER", FORECLOSURE: "LOAN_FORECLOSURE", CANCELLATION: "LOAN_CANCELLATION" };
+      const rawApplies = src.policy_category === "SUPPORT"
+        ? String(src.rules?.applies_to_category || "SUPPORT").toUpperCase()
+        : "SUPPORT";
       const normApplies = (rawApplies === "COMPLAINT" || rawApplies === "COMPLAINTS")
         ? "COMPLAINTS"
         : (rawApplies === "QUERY" || rawApplies === "QUERIES")
@@ -788,12 +791,16 @@ document.addEventListener("click", async (e) => {
       if (!isSup && ["FEE", "LOAN", "BILL", "BILLING_CYCLE"].includes(src.policy_category)) {
         state.policyCreateDetCat = src.policy_category;
       }
+      const copiedRules = { ...(src.rules || {}) };
+      if (!copiedRules.catalogue_code && catToCode[src.policy_category]) {
+        copiedRules.catalogue_code = catToCode[src.policy_category];
+      }
       state.policyCopyDraft = {
         source_id: src.policy_id,
         policy_code: `${src.policy_code}_COPY`,
         policy_category: src.policy_category,
         policy_name: `Copy of ${src.policy_name || humanize(src.policy_code)}`,
-        rules: src.rules || {},
+        rules: copiedRules,
       };
       state.selectedPolicyId = null;
       state.creatingPolicy = true;
@@ -3134,16 +3141,15 @@ function policyProgramSearchCard(selectedProg, policyCount) {
   const setupFilter = state.policyFilterSetup || "";
   const catFilter = state.policyFilterCategory || "";
   const categories = [
-    "FEE", "WAIVER", "SERVICE_REQUEST", "SUPPORT", "CAMPAIGN",
-    "LOAN", "FORECLOSURE", "CANCELLATION", "BILL", "BILLING_CYCLE",
-    "DELINQUENCY", "LIMIT", "REPAYMENT",
+    "FEE", "LOAN", "BILL", "BILLING_CYCLE", "REPAYMENT", "DELINQUENCY",
+    "SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION",
   ];
   return `
     <div class="card" style="margin-bottom:16px">
       <div class="card-head">
         <div>
           <h2>Policy Filters</h2>
-          <p class="hint">Filter by Program, Policy Setup Type (Deterministic vs. Support), and Policy Category.</p>
+          <p class="hint">Filter by Program, Policy Setup Type (Deterministic vs. Non-Deterministic), and Policy Category.</p>
         </div>
         <span class="muted mono">${policyCount} policies</span>
       </div>
@@ -3196,6 +3202,7 @@ async function renderPolicies() {
   const selected = state.policyProgram || "";
 
   const qs = new URLSearchParams();
+  qs.set("ui_only", "true");
   if (selected) qs.set("program_id", selected);
   if (state.policyFilterSetup) qs.set("policy_setup_type", state.policyFilterSetup);
   if (state.policyFilterCategory) qs.set("category", state.policyFilterCategory);
@@ -3213,12 +3220,13 @@ async function renderPolicies() {
     if (pol) {
       const ruleEntries = Object.entries(pol.rules || {});
       const setupType = pol.policy_setup_type || (pol.policy_category === "SUPPORT" ? "SUPPORT" : "DETERMINISTIC");
+      const isNonDet = setupType === "NON_DETERMINISTIC" || setupType === "SUPPORT" || ["SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION"].includes(pol.policy_category);
       body.innerHTML = `
         ${policyProgramSearchCard(selectedProgObj, state.policies.length)}
         <div class="ops-bar" style="margin-bottom:14px">
           <button class="btn btn-secondary btn-sm" type="button" data-policy-back="1">&#8592; Back to Policies</button>
           <div class="btn-row">
-            ${badge(setupType === "SUPPORT" ? "SUPPORT POLICY" : "DETERMINISTIC POLICY", setupType === "SUPPORT" ? "info" : "plain")}
+            ${badge(isNonDet ? "NON-DETERMINISTIC POLICY" : "DETERMINISTIC POLICY", isNonDet ? "info" : "plain")}
             ${badge(pol.status, statusTone(pol.status))}
             ${canMakePolicy ? `<button class="btn btn-secondary btn-sm" type="button" data-policy-copy="${esc(pol.policy_id)}">Copy as New Policy</button>` : ""}
             ${pol.status === "DRAFT" ? `<button class="btn btn-sm" data-activate-policy="${esc(pol.policy_id)}">Activate Policy</button>` : ""}
@@ -3282,9 +3290,9 @@ async function renderPolicies() {
     const createTargetProg = state.policyCreateProgram || selected || state.programs[0]?.program_id || "";
     const [detData, allPolData] = await Promise.all([
       createTargetProg
-        ? api(`${CMS}/programs/${encodeURIComponent(createTargetProg)}/policies?policy_setup_type=DETERMINISTIC`).catch(() => ({ items: [] }))
+        ? api(`${CMS}/programs/${encodeURIComponent(createTargetProg)}/policies?policy_setup_type=DETERMINISTIC&ui_only=true`).catch(() => ({ items: [] }))
         : Promise.resolve({ items: [] }),
-      api(`${CMS}/policies`).catch(() => ({ items: [] })),
+      api(`${CMS}/policies?ui_only=true`).catch(() => ({ items: [] })),
     ]);
     state.allPoliciesCatalog = allPolData.items || [];
     const allowedDetCats = ["FEE", "LOAN", "BILL", "BILLING_CYCLE"];
@@ -3298,27 +3306,62 @@ async function renderPolicies() {
       ? "SUPPORT"
       : ((rawApplies === "COMPLAINT" || rawApplies === "COMPLAINTS") ? "COMPLAINTS" : "QUERIES");
     const catFilterKey = normApplies === "SUPPORT" ? "REQUEST" : (normApplies === "COMPLAINTS" ? "COMPLAINT" : "QUERY");
+
+    // Curated Support issue types (excludes Post Payment, Redeem Reward Points, Send PIN-set link, Download Statement)
+    const curatedSupportList = [
+      ["LOAN_CONVERSION", "Loan Conversion"],
+      ["LOAN_FORECLOSURE", "Loan Foreclosure"],
+      ["LOAN_CANCELLATION", "Loan Cancellation"],
+      ["CARD_REPLACEMENT", "Card Replacement"],
+      ["ADDON_CARD", "Add On Card"],
+      ["SUPPLEMENTARY_CARD", "Supplementary Card"],
+      ["TEMPORARY_ADDRESS_CHANGE", "Temporary Address Change"],
+      ["EMAIL_ADDRESS_CHANGE", "Email Address Change"],
+      ["PERMANENT_ADDRESS_CHANGE", "Permanent Address Change"],
+      ["ACCOUNT_BLOCK_UNBLOCK", "Account Block and Unblock"],
+      ["TEMP_CARD_BLOCK_UNBLOCK", "Temporary Card Block and Unblock"],
+      ["PERM_CARD_BLOCK_UNBLOCK", "Permanent Card Block and Unblock"],
+      ["CHANNEL_LIMIT_UPDATE", "Channel level control change and limit change"],
+      ["DISPUTE_LOGGING", "Dispute Logging"],
+      ["FEE_WAIVER", "Fee Waiver"],
+      ["INTEREST_WAIVER", "EMI Interest Waiver"],
+      ["SURPLUS_WITHDRAWAL", "Surplus Refund"],
+      ["ONE_TIME_SETTLEMENT", "One Time Settlement"],
+      ["LIMIT_INCREASE", "Credit Limit Increase"],
+      ["STATEMENT_RETRIGGER", "Send Statement"],
+      ["PAYMENT_LINK", "Payment Link (Collection link sent to customer's registered email address)"],
+      ["CARD_UPGRADE", "Upgrade"],
+      ["ACCOUNT_CLOSURE", "Close Account"],
+      ["BILLING_CYCLE_CHANGE", "Billing Cycle Change"],
+    ];
     const filteredCatalogue = catalogueItems.filter((e) => (e.category || "").toUpperCase() === catFilterKey);
 
-    const issueOpts = normApplies === "QUERIES"
-      ? [
-          { code: "*", label: "* — All Queries (Direct API Fetch)" },
-          ...filteredCatalogue.map((e) => ({ code: e.code, label: `${e.name} (${e.code})` })),
-        ]
-      : filteredCatalogue.map((e) => ({ code: e.code, label: `${e.name} (${e.code})` }));
+    const issueOpts = normApplies === "SUPPORT"
+      ? curatedSupportList.map(([code, name]) => ({ code, label: `${name} (${code})` }))
+      : (normApplies === "QUERIES"
+        ? [
+            { code: "*", label: "* — All Queries (Direct API Fetch)" },
+            ...filteredCatalogue.map((e) => ({ code: e.code, label: `${e.name} (${e.code})` })),
+          ]
+        : filteredCatalogue.map((e) => ({ code: e.code, label: `${e.name} (${e.code})` })));
 
     const validIssueCodes = new Set(issueOpts.map((o) => o.code));
-    const draftCatCode = validIssueCodes.has(draftRules.catalogue_code)
-      ? draftRules.catalogue_code
-      : (issueOpts[0]?.code || "");
+    const draftCatCode = (state.policyCreateCatCode && validIssueCodes.has(state.policyCreateCatCode))
+      ? state.policyCreateCatCode
+      : (validIssueCodes.has(draftRules.catalogue_code) ? draftRules.catalogue_code : (issueOpts[0]?.code || ""));
+    const parentPolicyRequiredCodes = new Set([
+      "FEE_WAIVER", "INTEREST_WAIVER", "LOAN_CONVERSION", "LOAN_FORECLOSURE", "LOAN_CANCELLATION",
+    ]);
+    const requiresParentPolicy = parentPolicyRequiredCodes.has(draftCatCode);
     const draftDetId = draftRules.tagged_deterministic_policy_id
       || detInstances.find((d) => d.policy_code === draftRules.tagged_deterministic_policy_code)?.policy_id
-      || detInstances[0]?.policy_id
-      || "";
+      || (requiresParentPolicy ? (detInstances[0]?.policy_id || "") : "");
     const draftInstr = draftRules.agent_instructions
       || (normApplies === "QUERIES"
-        ? "Answer the customer's query directly by fetching authoritative data from the underlying Core CMS Query APIs. No deterministic policy approval is required."
-        : `When handling this ${normApplies === "COMPLAINTS" ? "complaint" : "support request"}, verify the customer's account details, refer to the tagged deterministic policy instance, and clearly share the logged Service Request ID.`);
+        ? "Answer the customer's query directly by fetching authoritative data from the underlying Core CMS Query APIs."
+        : (requiresParentPolicy
+          ? `Refer to the parent deterministic policy to verify whether ${humanize(draftCatCode)} is allowed to be logged on this account. If permitted, log the request and share the Service Request ID.`
+          : `When handling ${humanize(draftCatCode)}, verify the customer's account details, follow these instructions, and share the logged Service Request ID.`));
 
     // Deterministic category (strictly FEE, LOAN, BILL, BILLING_CYCLE)
     const detCat = allowedDetCats.includes(state.policyCreateDetCat)
@@ -3454,18 +3497,24 @@ async function renderPolicies() {
                 <option value="COMPLAINTS" ${normApplies === "COMPLAINTS" ? "selected" : ""}>Complaints</option>
                 <option value="QUERIES" ${normApplies === "QUERIES" ? "selected" : ""}>Queries (Direct API Fetch)</option>
               </select></div>
-            <div class="field"><label>${normApplies === "QUERIES" ? "Query Type" : `Exact ${normApplies === "COMPLAINTS" ? "Complaint" : "Support"} Issue Type`}</label>
-              <select name="catalogue_code" required>
+            <div class="field"><label>${normApplies === "QUERIES" ? "Query Issue Type" : `Exact ${normApplies === "COMPLAINTS" ? "Complaint" : "Support"} Issue Type`}</label>
+              <select id="policy-create-cat-code" name="catalogue_code" required>
                 ${issueOpts.map((o) => `<option value="${esc(o.code)}" ${o.code === draftCatCode ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
               </select></div>
-            ${normApplies !== "QUERIES" ? `
-              <div class="field full"><label>Tagged Deterministic Policy Instance (Required for ${esc(humanize(normApplies))})</label>
+            ${requiresParentPolicy ? `
+              <div class="field full"><label>Parent Deterministic Policy (Required — governs whether ${esc(humanize(draftCatCode))} is allowed)</label>
                 <select name="tagged_deterministic_policy_id" required>
                   ${detInstances.map((dp) => `<option value="${esc(dp.policy_id)}" ${dp.policy_id === draftDetId ? "selected" : ""}>#${esc(String(dp.number || "—"))} · ${esc(dp.policy_name || humanize(dp.policy_code))} (${esc(humanize(dp.policy_category))} · v${dp.version} · ${esc(dp.status)})</option>`).join("") || `<option value="">No Fee / Loan / Bill / Billing Cycle policies on this program yet</option>`}
                 </select></div>
-            ` : `<div class="field full"><div class="hint" style="padding:10px 12px;background:var(--paper);border:1px solid var(--line);border-radius:8px">
-                <strong>Direct API Fetch:</strong> Query policies answer customer questions straightforwardly by fetching data from the underlying Core CMS Query APIs — no deterministic policy instance tag is required.
-              </div></div>`}
+            ` : (normApplies === "QUERIES" ? `<div class="field full"><div class="hint" style="padding:10px 12px;background:var(--paper);border:1px solid var(--line);border-radius:8px">
+                <strong>Direct API Fetch:</strong> Query policies answer customer questions straightforwardly by fetching data from the underlying Core CMS Query APIs — no parent deterministic policy is required.
+              </div></div>` : `
+              <div class="field full"><label>Parent Deterministic Policy (Optional)</label>
+                <select name="tagged_deterministic_policy_id">
+                  <option value="" ${!draftDetId ? "selected" : ""}>None — Standalone ${esc(humanize(normApplies))} Policy</option>
+                  ${detInstances.map((dp) => `<option value="${esc(dp.policy_id)}" ${dp.policy_id === draftDetId ? "selected" : ""}>#${esc(String(dp.number || "—"))} · ${esc(dp.policy_name || humanize(dp.policy_code))} (${esc(humanize(dp.policy_category))} · v${dp.version} · ${esc(dp.status)})</option>`).join("")}
+                </select></div>
+            `)}
             <div class="field"><label>Policy Name</label><input name="policy_name" required value="${esc(draftPolicyName)}" /></div>
             <div class="field"><label>Effective from</label><input name="effective_from" type="date" value="${esc(draftEffFrom)}" /></div>
             <div class="field full"><label>Agent Instructions (Plain English)</label>
@@ -3509,17 +3558,19 @@ async function renderPolicies() {
         <thead><tr><th>Policy ID</th><th>Policy</th><th>Program</th><th>Setup Type</th><th>Category</th><th class="num">Version</th>
           <th>Status</th><th>Summary / Tagged Policy</th><th></th></tr></thead>
         <tbody>${state.policies.map((p) => {
-          const st = p.policy_setup_type || (p.policy_category === "SUPPORT" ? "SUPPORT" : "DETERMINISTIC");
-          const preview = st === "SUPPORT"
-            ? `[${p.rules?.applies_to_category || "REQUEST"} · Det: ${p.rules?.tagged_deterministic_policy_code || "—"}] ${p.rules?.agent_instructions || ""}`
-            : compactRules(p.rules);
+          const isNonDet = p.policy_setup_type === "NON_DETERMINISTIC"
+            || p.policy_setup_type === "SUPPORT"
+            || ["SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION"].includes(p.policy_category);
+          const preview = p.policy_category === "SUPPORT"
+            ? `[${p.rules?.applies_to_category || "SUPPORT"}${p.rules?.tagged_deterministic_policy_code ? ` · Det: ${p.rules.tagged_deterministic_policy_code}` : ""}] ${p.rules?.agent_instructions || ""}`
+            : (isNonDet ? `[SUPPORT · ${humanize(p.policy_category)}] ${compactRules(p.rules)}` : compactRules(p.rules));
           return `<tr class="row-link" data-policy-open="${esc(p.policy_id)}">
             <td class="mono">#${esc(String(p.number || "—"))}</td>
             <td class="strong" style="color:var(--brand)">${esc(p.policy_name || humanize(p.policy_code))}
               <div class="muted" style="font-size:11px">${esc(humanize(p.policy_code))} · from ${esc(p.effective_from || "—")}</div></td>
             <td>${esc(p.program_name || "—")}</td>
-            <td>${badge(st === "SUPPORT" ? "SUPPORT" : "DETERMINISTIC", st === "SUPPORT" ? "info" : "plain")}</td>
-            <td>${esc(humanize(p.policy_category))}</td>
+            <td>${badge(isNonDet ? "NON-DETERMINISTIC" : "DETERMINISTIC", isNonDet ? "info" : "plain")}</td>
+            <td>${esc(humanize(p.policy_category))}${isNonDet && p.policy_category !== "SUPPORT" ? ` <span class="muted" style="font-size:11px">(Support)</span>` : ""}</td>
             <td class="num mono">v${p.version}</td>
             <td>${badge(p.status, statusTone(p.status))}</td>
             <td style="max-width:280px"><code class="rules" title="${esc(preview)}">${esc(preview.slice(0, 95))}${preview.length > 95 ? "…" : ""}</code></td>
@@ -4110,9 +4161,10 @@ document.addEventListener("submit", async (e) => {
           catalogue_code: catCode,
           agent_instructions: data.agent_instructions,
         };
-        if (applies !== "QUERIES") {
+        if (data.tagged_deterministic_policy_id) {
           rules.tagged_deterministic_policy_id = data.tagged_deterministic_policy_id;
-        } else {
+        }
+        if (applies === "QUERIES") {
           rules.require_policy_lookup = false;
         }
         bodyPayload = {
@@ -5687,6 +5739,11 @@ document.addEventListener("change", (e) => {
     renderPolicies();
     return;
   }
+  if (e.target.id === "policy-create-cat-code") {
+    state.policyCreateCatCode = e.target.value;
+    renderPolicies();
+    return;
+  }
   if (e.target.id === "policy-create-det-cat") {
     state.policyCreateDetCat = e.target.value;
     if (state.policyCopyDraft) state.policyCopyDraft = null;
@@ -5730,8 +5787,11 @@ document.addEventListener("change", (e) => {
     }
     const src = (state.allPoliciesCatalog || state.policies || []).find((x) => x.policy_id === pid);
     if (src) {
-      const isSup = (src.policy_setup_type === "SUPPORT" || src.policy_setup_type === "NON_DETERMINISTIC" || src.policy_category === "SUPPORT");
-      const rawApplies = String(src.rules?.applies_to_category || "SUPPORT").toUpperCase();
+      const isSup = (src.policy_setup_type === "SUPPORT" || src.policy_setup_type === "NON_DETERMINISTIC" || ["SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION"].includes(src.policy_category));
+      const catToCode = { WAIVER: "FEE_WAIVER", FORECLOSURE: "LOAN_FORECLOSURE", CANCELLATION: "LOAN_CANCELLATION" };
+      const rawApplies = src.policy_category === "SUPPORT"
+        ? String(src.rules?.applies_to_category || "SUPPORT").toUpperCase()
+        : "SUPPORT";
       const normApplies = (rawApplies === "COMPLAINT" || rawApplies === "COMPLAINTS")
         ? "COMPLAINTS"
         : (rawApplies === "QUERY" || rawApplies === "QUERIES")
@@ -5743,12 +5803,16 @@ document.addEventListener("change", (e) => {
       if (!isSup && ["FEE", "LOAN", "BILL", "BILLING_CYCLE"].includes(src.policy_category)) {
         state.policyCreateDetCat = src.policy_category;
       }
+      const copiedRules = { ...(src.rules || {}) };
+      if (!copiedRules.catalogue_code && catToCode[src.policy_category]) {
+        copiedRules.catalogue_code = catToCode[src.policy_category];
+      }
       state.policyCopyDraft = {
         source_id: src.policy_id,
         policy_code: `${src.policy_code}_COPY`,
         policy_category: src.policy_category,
         policy_name: `Copy of ${src.policy_name || humanize(src.policy_code)}`,
-        rules: src.rules || {},
+        rules: copiedRules,
       };
       renderPolicies();
     }

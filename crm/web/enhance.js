@@ -43,39 +43,34 @@ function usageBar(l) {
 
 const ACTION_GROUPS = [
   ["Money", [
-    ["post_payment", "post-payment", "Post a payment"],
-    ["emi_conversion", "emi-convert", "Convert purchases to EMI"],
-    ["log_waiver", "waiver", "Waive a fee (approval)"],
-    ["emi_interest_waiver", "emi-interest-waiver", "Waive EMI interest (approval)"],
-    ["raise_chargeback", "chargeback", "Raise a chargeback (approval)"],
-    ["surplus_withdrawal", "surplus-withdrawal", "Refund surplus to bank (approval)"],
-    ["rewards", "rewards-redeem", "Redeem reward points"],
+    ["emi_conversion", "emi-convert", "Loan Conversion"],
+    ["log_waiver", "waiver", "Fee Waiver (approval)"],
+    ["emi_interest_waiver", "emi-interest-waiver", "EMI Interest Waiver (approval)"],
+    ["raise_chargeback", "chargeback", "Dispute Logging (approval)"],
+    ["surplus_withdrawal", "surplus-withdrawal", "Surplus Refund (approval)"],
+    ["statement_email", "payment-link", "Send Payment Link"],
   ]],
   ["Limits", [
-    ["limit_increase", "limit", "Increase credit limit (approval)"],
-    ["limit_decrease", "limit-decrease", "Decrease credit limit"],
-    ["channel_controls", "channel-controls", "Channel controls"],
+    ["limit_increase", "limit", "Credit Limit Increase (approval)"],
+    ["channel_controls", "channel-controls", "Channel level control & limit change"],
   ]],
   ["Cards", [
-    ["card_lock", "card-lock", "Lock card (temporary)"],
-    ["card_lock", "card-unlock", "Unlock card (approval)"],
-    ["card_pin", "card-pin", "Send PIN-set link"],
-    ["card_block", "card-block-perm", "Block card permanently", true],
-    ["card_replacement", "card-replace", "Replace card (approval)"],
-    ["card_replacement", "card-upgrade", "Upgrade card"],
-    ["channel_controls", "usage-switch", "Domestic / international usage"],
-    ["supplementary_card", "supp-card", "Supplementary card (approval)"],
-    ["addon_card", "addon-card", "Add-on card (approval)"],
+    ["card_lock", "card-lock", "Temporary Card Block"],
+    ["card_lock", "card-unlock", "Temporary Card Unblock (approval)"],
+    ["card_block", "card-block-perm", "Permanent Card Block", true],
+    ["card_replacement", "card-replace", "Card Replacement (approval)"],
+    ["card_replacement", "card-upgrade", "Upgrade"],
+    ["supplementary_card", "supp-card", "Supplementary Card (approval)"],
+    ["addon_card", "addon-card", "Add On Card (approval)"],
   ]],
   ["Statements & contact", [
-    ["statement_email", "statement", "E-mail or download a statement"],
-    ["statement_email", "statement-retrigger", "Re-send statement e-mail"],
-    ["contact_update", "contact-update", "Update mobile or e-mail"],
-    ["contact_update", "address-change", "Update address"],
+    ["statement_email", "statement-retrigger", "Send Statement"],
+    ["contact_update", "contact-update", "Email Address Change"],
+    ["contact_update", "address-change", "Temporary / Permanent Address Change"],
   ]],
   ["Account", [
-    ["collections:offer_ots", "ots", "One-time settlement"],
-    ["account_closure", "closure", "Close account (approval)", true],
+    ["collections:offer_ots", "ots", "One Time Settlement"],
+    ["account_closure", "closure", "Close Account (approval)", true],
   ]],
 ];
 
@@ -102,8 +97,8 @@ renderSupport = function renderSupportWB() {
           ${accounts.length > 1 ? `<div class="btn-row" style="margin-top:8px">${accounts.map((a) => `<button class="pill ${a.account_id === state.accountId ? "is-active" : ""}" data-account="${esc(a.account_id)}">${esc(a.program_name || a.program_id)} · #${esc(String(a.account_number ?? "—"))}</button>`).join("")}</div>` : ""}
         </div>
         <div class="acct-actions">
-          ${canFeature("support", "post_payment") ? `<button class="btn" data-a360-modal="post-payment">Post payment</button>` : ""}
-          ${canFeature("support", "statement_email") && (c.bills || []).length ? `<button class="btn btn-secondary" data-a360-modal="statement">Statement</button>` : ""}
+          ${canFeature("support", "statement_email") && (c.bills || []).length ? `<button class="btn btn-secondary" data-a360-modal="statement-retrigger">Send Statement</button>` : ""}
+          ${canFeature("support", "statement_email") ? `<button class="btn btn-secondary" data-a360-modal="payment-link">Send Payment Link</button>` : ""}
           ${menu ? `<div class="dropdown"><button class="btn btn-secondary" type="button" data-dropdown-toggle="a360-actions-menu" aria-haspopup="menu">More actions ▾</button>
             <div class="dropdown-menu" id="a360-actions-menu" hidden style="right:0;left:auto">${menu}</div></div>` : ""}
         </div>
@@ -275,6 +270,13 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
     <div class="full"><button class="btn ${danger ? "btn-danger" : ""}" type="submit">${label}</button></div></form>`;
   const bill = (c.bills || []).find((b) => b.is_current) || (c.bills || [])[0];
   switch (action) {
+    case "payment-link": {
+      const dueInr = ((c.balance?.total_outstanding_paise || 0) / 100).toFixed(2);
+      return openModal("Send Payment Link", form("x-a360-payment-link", `
+        <div class="field full"><div class="hint">Sends a collection payment link to the customer's registered email address (<strong>${esc(c.customer?.email_id || "registered email")}</strong>).</div></div>
+        <div class="field"><label for="pl-amt">Amount (INR)</label><input id="pl-amt" name="amount_inr" type="number" step="0.01" min="1" required value="${esc(dueInr)}" /></div>
+        <div class="field"><label for="pl-r">Reason</label><input id="pl-r" name="reason" value="Collection payment link requested by customer" /></div>`, "Send Payment Link"));
+    }
     case "post-payment":
       return showHtmlModal("Post a payment", f(`
         <p class="hint full">Outstanding ${money(c.balance.total_outstanding_paise)}${bill ? ` · minimum due ${money(bill.minimum_amount_due_paise)} by ${shortDate(bill.payment_due_date)}` : ""}. The payment is apportioned immediately.</p>
@@ -1327,6 +1329,13 @@ window.handleEnhanceForm = async function handleEnhanceForm(kind, data, form) {
     case "x-block-filter":
       state.blockFilters = { status: data.status, level: data.level, q: data.q };
       return renderBlocks();
+    case "x-a360-payment-link": {
+      const amount = rupeesToPaise(data.amount_inr);
+      if (!amount) { toast("Enter an amount.", "error"); return; }
+      const out = await raiseSR("PAYMENT_LINK", { amount_paise: amount, reason: data.reason || "Collection payment link" }, "Payment link sent to registered email");
+      closeModal();
+      return showResult("Payment Link Sent", out);
+    }
     case "x-a360-post-payment": {
       const amount = rupeesToPaise(data.amount);
       const { confirmed } = await confirmDialog({ title: "Post payment", message: `Post ${money(amount)} via ${data.channel} and apportion it now?`, confirmLabel: `Post ${money(amount)}` });

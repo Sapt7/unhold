@@ -625,24 +625,26 @@ def _validate_campaign_policy(rules: dict[str, Any]) -> None:
 
 
 def _validate_support_policy(rules: dict[str, Any]) -> None:
+    from cms.domain.catalogue import PARENT_POLICY_REQUIRED_CODES
+
     applies = str(rules.get("applies_to_category") or "").upper()
     if applies not in ("SUPPORT", "REQUEST", "COMPLAINTS", "COMPLAINT", "QUERIES", "QUERY"):
         raise ValidationFailed(
             "non-deterministic policy requires applies_to_category in SUPPORT, COMPLAINTS, or QUERIES",
             code="BAD_SUPPORT_POLICY")
-    is_query = applies in ("QUERIES", "QUERY")
-    code = str(rules.get("catalogue_code") or "").strip()
+    code = str(rules.get("catalogue_code") or "").strip().upper()
     if not code:
         raise ValidationFailed(
             "non-deterministic policy requires catalogue_code",
             code="BAD_SUPPORT_POLICY")
-    if not is_query:
+    if code in PARENT_POLICY_REQUIRED_CODES:
         det_code = str(rules.get("tagged_deterministic_policy_code") or "").strip()
         det_id = str(rules.get("tagged_deterministic_policy_id") or "").strip()
         if not det_code and not det_id:
             raise ValidationFailed(
-                "support and complaint policies must be tagged to a specific deterministic "
-                "policy instance (tagged_deterministic_policy_id / tagged_deterministic_policy_code)",
+                f"{code} must refer to a parent deterministic policy "
+                "(tagged_deterministic_policy_id / tagged_deterministic_policy_code) "
+                "to determine whether this issue is allowed to be logged",
                 code="BAD_SUPPORT_POLICY")
     instr = str(rules.get("agent_instructions") or "").strip()
     if not instr:

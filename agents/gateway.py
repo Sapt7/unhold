@@ -21,6 +21,7 @@ from cms.services.sr_policy import ServiceRequestPolicyService
 class CmsGateway(Protocol):
     def get_account_view(self, account_id: str) -> dict[str, Any]: ...
     def answer_query(self, account_id: str, query_code: str, params: dict, asked_by: str) -> dict[str, Any]: ...
+    def list_waivable_transactions(self, account_id: str, *, fee_type: str | None = None) -> dict[str, Any]: ...
     def evaluate_sr_policy(
         self, account_id: str, sr_code: str, *, fee_policy_code: str | None,
         fee_charge_id: str | None, requested_amount_paise: int | None
@@ -51,6 +52,57 @@ class InProcessCmsGateway:
     def answer_query(self, account_id: str, query_code: str, params: dict, asked_by: str) -> dict[str, Any]:
         with session_scope() as session:
             return QueryService(session).answer(account_id, query_code, params=params, asked_by=asked_by)
+
+    def list_waivable_transactions(
+        self, account_id: str, *, fee_type: str | None = None
+    ) -> dict[str, Any]:
+        from sqlalchemy import select
+        from cms.models import FeeCharge, LedgerEntry
+
+        with session_scope() as session:
+            fc_stmt = select(FeeCharge).where(FeeCharge.account_id == account_id)
+            if fee_type:
+                fc_stmt = fc_stmt.where(FeeCharge.fee_type == fee_type.upper())
+            fees = list(session.scalars(fc_stmt.order_by(FeeCharge.created_at.desc())))
+
+            emi_stmt = (
+                select(LedgerEntry)
+                .where(
+                    LedgerEntry.account_id == account_id,
+                    LedgerEntry.ledger_code.in_(("EMI_INTEREST_RECEIVABLE", "EMI_INTEREST")),
+                    LedgerEntry.entry_direction == "D",
+                )
+                .order_by(LedgerEntry.created_at.desc())
+                .limit(20)
+            )
+            emi_entries = list(session.scalars(emi_stmt))
+            return {
+                "account_id": account_id,
+                "fee_charges": [
+                    {
+                        "fee_charge_id": f.fee_charge_id,
+                        "voucher_id": f.voucher_id,
+                        "fee_type": f.fee_type,
+                        "fee_amount_paise": f.fee_amount_paise,
+                        "gst_paise": f.gst_paise,
+                        "total_paise": (f.fee_amount_paise or 0) + (f.gst_paise or 0),
+                        "status": f.status,
+                        "posted_at": f.created_at.isoformat() if f.created_at else None,
+                    }
+                    for f in fees
+                ],
+                "emi_interest_entries": [
+                    {
+                        "entry_id": e.entry_id,
+                        "transaction_number": e.transaction_number,
+                        "voucher_id": e.voucher_id,
+                        "amount_paise": e.billing_amount_paise,
+                        "narrative": e.narrative,
+                        "transaction_date": e.transaction_date.isoformat() if e.transaction_date else None,
+                    }
+                    for e in emi_entries
+                ],
+            }
 
     def evaluate_sr_policy(
         self, account_id: str, sr_code: str, *, fee_policy_code: str | None = None,

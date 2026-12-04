@@ -841,11 +841,11 @@ class ServiceRequestService:
 
             loans = LoanService(self.session)
             fc = loans.quote_foreclosure(params["loan_id"])
-            res = loans.execute_foreclosure(fc.foreclosure_id,
+            res = loans.execute_foreclosure(fc.loan_foreclosure_id,
                                             consent_ref=request.service_request_id)
             return {"executed": "LOAN_FORECLOSURE", "loan_id": params["loan_id"],
-                    "foreclosure_id": res.foreclosure_id,
-                    "settlement_paise": res.total_payable_paise}
+                    "foreclosure_id": fc.loan_foreclosure_id,
+                    "settlement_paise": res.get("total_payable_paise") if isinstance(res, dict) else getattr(fc, "total_payable_paise", 0)}
         if code == "LOAN_CANCELLATION" and params.get("loan_id"):
             from cms.services.loans import LoanService
 
@@ -902,6 +902,100 @@ class ServiceRequestService:
             return {"executed": "UNRECOGNISED_AUTHORISATION",
                     "authorisation_id": auth.authorisation_id,
                     "released_paise": auth.authorisation_amount_paise}
+        if code == "PAYMENT_LINK":
+            from cms.models import CommunicationLog, Customer
+            from cms.services.ledger import LedgerService
+
+            cust = self.session.get(Customer, request.customer_id)
+            email = (cust.customer_email_id if cust else None) or ""
+            if not email:
+                raise Conflict("customer has no registered email address for payment link",
+                               code="NO_REGISTERED_EMAIL")
+            bal = LedgerService(self.session).balance(request.account_id)
+            amt = int(params.get("amount_paise") or bal.total_outstanding_paise or 0)
+            link_token = new("pay")[-10:].upper()
+            pay_url = f"https://pay.unstop.local/collect/{link_token}"
+            now_utc = datetime.now(timezone.utc)
+            comm = CommunicationLog(
+                communication_id=new("comm"),
+                account_id=request.account_id,
+                customer_id=request.customer_id,
+                channel="EMAIL",
+                template="COLLECTION_PAYMENT_LINK",
+                recipient=email,
+                subject=f"Payment Link for Account — INR {amt / 100:,.2f} ({pay_url})",
+                delivery_status="DELIVERED",
+                trigger="PAYMENT_LINK_SR",
+                triggered_by=actor_user_id,
+                sent_at=now_utc,
+                delivered_at=now_utc,
+            )
+            self.session.add(comm)
+            self.session.flush()
+            return {
+                "executed": "PAYMENT_LINK",
+                "communication_id": comm.communication_id,
+                "emailed_to": email,
+                "amount_paise": amt,
+                "payment_link": pay_url,
+                "delivery_status": "DELIVERED",
+            }
+        if code in ("TEMPORARY_ADDRESS_CHANGE", "PERMANENT_ADDRESS_CHANGE"):
+            from cms.models import Customer
+
+            cust = self.session.get(Customer, request.customer_id)
+            if cust:
+                addr_parts = [params.get("line1"), params.get("city"), params.get("state"), params.get("pincode")]
+                addr_str = ", ".join(str(p) for p in addr_parts if p)
+                if hasattr(cust, "customer_address") and addr_str:
+                    cust.customer_address = addr_str
+                self.session.flush()
+            return {"executed": code, "address_type": "TEMPORARY" if code == "TEMPORARY_ADDRESS_CHANGE" else "PERMANENT",
+                    "updated": {k: params.get(k) for k in ("line1", "city", "state", "pincode") if params.get(k)}}
+        if code == "EMAIL_ADDRESS_CHANGE" and params.get("email"):
+            from cms.models import Customer
+
+            cust = self.session.get(Customer, request.customer_id)
+            if not cust:
+                raise NotFound("customer not found")
+            cust.customer_email_id = str(params["email"]).strip()
+            self.session.flush()
+            return {"executed": "EMAIL_ADDRESS_CHANGE", "email": cust.customer_email_id}
+        if code == "ACCOUNT_BLOCK_UNBLOCK":
+            from cms.services.blockcodes import BlockCodeService
+
+            action = str(params.get("action") or "BLOCK").upper()
+            bcs = BlockCodeService(self.session)
+            if action == "UNBLOCK":
+                bcs.remove_account_block(request.account_id, reason=reason, actor=actor_user_id)
+                return {"executed": "ACCOUNT_BLOCK_UNBLOCK", "action": "UNBLOCK"}
+            bcs.apply_account_block(request.account_id, "ACCOUNT_TEMP_BLOCK", reason=reason, actor=actor_user_id)
+            return {"executed": "ACCOUNT_BLOCK_UNBLOCK", "action": "BLOCK"}
+        if code in ("TEMP_CARD_BLOCK_UNBLOCK", "PERM_CARD_BLOCK_UNBLOCK") and params.get("card_id"):
+            from cms.services.blockcodes import BlockCodeService
+
+            action = str(params.get("action") or "BLOCK").upper()
+            bcs = BlockCodeService(self.session)
+            if action == "UNBLOCK":
+                if code == "PERM_CARD_BLOCK_UNBLOCK":
+                    raise Conflict("permanently blocked cards cannot be unblocked", code="PERM_BLOCK_IRREVERSIBLE")
+                bcs.remove_card_block(params["card_id"], reason=reason, actor=actor_user_id)
+                return {"executed": code, "action": "UNBLOCK", "card_id": params["card_id"]}
+            alias = "CARD_PERM_BLOCK" if code == "PERM_CARD_BLOCK_UNBLOCK" else "CARD_TEMP_BLOCK"
+            bcs.apply_card_block(params["card_id"], alias, reason=reason, actor=actor_user_id)
+            return {"executed": code, "action": "BLOCK", "card_id": params["card_id"]}
+        if code == "DISPUTE_LOGGING" and params.get("entry_id"):
+            from cms.services.disputes import DisputeService
+
+            d = DisputeService(self.session).raise_dispute(
+                request.account_id,
+                ledger_entry_id=params["entry_id"],
+                dispute_type="CHARGEBACK",
+                amount_paise=int(params.get("amount_paise") or 0) or None,
+                reason=reason,
+                actor=actor_user_id,
+            )
+            return {"executed": "DISPUTE_LOGGING", "dispute_id": d.dispute_id}
         if code == "PAYMENT_NOT_REFLECTED" and params.get("amount_paise"):
             from cms.services.billing import BillingService
 

@@ -318,10 +318,11 @@ class QueryService:
                           "direction": e.entry_direction,
                           "amount_paise": e.transaction_amount_paise,
                           "date": e.transaction_date.isoformat(),
+                          "merchant_name": e.merchant_name,
                           "narrative": e.narrative} for e in entries],
             "pending_authorisations": [{"authorisation_id": a.authorisation_id,
                                         "amount_paise": a.authorisation_amount_paise,
-                                        "channel": a.channel,
+                                        "channel": getattr(a, "transaction_channel", None),
                                         "merchant_name": a.merchant_name} for a in holds],
         }
 
