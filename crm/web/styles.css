@@ -651,3 +651,151 @@ tr.expand-row td {
   margin-bottom: 12px;
   border-bottom: 1px solid var(--line);
 }
+
+/* ---------------- Unstop DLS Custom Dropdown & Type-Ahead (>5 options) ---------------- */
+.unstop-select {
+  position: relative;
+  display: block;
+  width: 100%;
+}
+.unstop-select.is-compact {
+  display: inline-block;
+  width: auto;
+  min-width: 140px;
+}
+.unstop-select select[data-dls-upgraded="1"] {
+  position: absolute !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.unstop-select-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  min-height: 38px;
+  background: var(--surface, #fff);
+  color: var(--ink, #111827);
+  border: 1px solid var(--line-strong, #d1d5db);
+  border-radius: var(--radius, 8px);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.unstop-select.is-compact .unstop-select-trigger {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.unstop-select-trigger:hover {
+  border-color: var(--brand, #4f46e5);
+}
+.unstop-select-trigger:focus-visible,
+.unstop-select.is-open .unstop-select-trigger {
+  outline: none;
+  border-color: var(--brand, #4f46e5);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand, #4f46e5) 16%, transparent);
+}
+.unstop-select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.unstop-select-chev {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  opacity: .65;
+  transition: transform .15s ease;
+}
+.unstop-select.is-open .unstop-select-chev {
+  transform: rotate(180deg);
+}
+.unstop-select-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  min-width: 220px;
+  background: var(--surface, #fff);
+  border: 1px solid var(--line-strong, #d1d5db);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, .16);
+  z-index: 9999;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.unstop-select.is-compact .unstop-select-menu {
+  left: auto;
+  right: 0;
+  min-width: 190px;
+}
+.unstop-select-menu[hidden] {
+  display: none !important;
+}
+.unstop-select-search-wrap {
+  padding: 8px;
+  border-bottom: 1px solid var(--line, #e5e7eb);
+  background: var(--paper, #f9fafb);
+}
+.unstop-select-search {
+  width: 100%;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--ink, #111827);
+  background: var(--surface, #fff);
+  border: 1px solid var(--line-strong, #d1d5db);
+  border-radius: 6px;
+}
+.unstop-select-search:focus {
+  outline: none;
+  border-color: var(--brand, #4f46e5);
+}
+.unstop-select-list {
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.unstop-select-opt {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink, #111827);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.unstop-select-opt:hover,
+.unstop-select-opt.is-active {
+  background: var(--paper, #f3f4f6);
+}
+.unstop-select-opt.is-selected {
+  background: color-mix(in srgb, var(--brand, #4f46e5) 12%, transparent);
+  color: var(--brand, #4f46e5);
+  font-weight: 600;
+}
+.unstop-select-hint {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--muted, #6b7280);
+  border-top: 1px solid var(--line, #e5e7eb);
+  background: var(--paper, #f9fafb);
+}

@@ -173,7 +173,20 @@ def test_security_and_reliability_hardening(client, session, account):
     assert bad["ok"] is False
     assert bad["error"] == "INVALID_JSON"
 
-    # 2. Sensitive SR (CONTACT_UPDATE) blocked when caller is unverified
+    # 2. Caller verification (OTP) is off by default; switched on, an unverified
+    #    caller cannot change sensitive details.
+    import os
+    tok0 = CURRENT_CALLER_VERIFIED.set(False)
+    try:
+        allowed = log_service_request(
+            acc_id, "CONTACT_UPDATE", "Update mobile, no OTP configured",
+            parameters_json='{"mobile": "9998887775"}',
+        )
+        assert allowed["ok"] is True
+    finally:
+        CURRENT_CALLER_VERIFIED.reset(tok0)
+
+    os.environ["CMS_REQUIRE_CALLER_VERIFICATION"] = "1"
     tok = CURRENT_CALLER_VERIFIED.set(False)
     try:
         denied = log_service_request(
@@ -196,6 +209,7 @@ def test_security_and_reliability_hardening(client, session, account):
         assert ok["status"] == "RESOLVED"
     finally:
         CURRENT_CALLER_VERIFIED.reset(tok2)
+        os.environ.pop("CMS_REQUIRE_CALLER_VERIFICATION", None)
 
     # 4. Idempotency-Key replay on POST /unhold/campaigns/run
     r1 = client.post(
@@ -212,3 +226,146 @@ def test_security_and_reliability_hardening(client, session, account):
     assert r1.json()["operation_id"]
     assert r1.json()["replayed"] is False
     assert r2.json()["replayed"] is True
+
+
+def test_support_vs_deterministic_policies_and_filters(client, session, account):
+    acc = account["account"]
+    session.commit()
+
+    # 1. Filter by SUPPORT setup type
+    r_sup = client.get(f"/api/cms/v1/policies?program_id={acc.program_id}&policy_setup_type=SUPPORT")
+    assert r_sup.status_code == 200
+    sup_items = r_sup.json()["items"]
+    assert len(sup_items) >= 4
+    assert all(p["policy_category"] == "SUPPORT" for p in sup_items)
+    codes = {p["policy_code"] for p in sup_items}
+    assert "SUPPORT_BASE_QUERY" in codes
+    assert "SUPPORT_BASE_COMPLAINT" in codes
+
+    # 2. Filter by DETERMINISTIC setup type
+    r_det = client.get(f"/api/cms/v1/policies?program_id={acc.program_id}&policy_setup_type=DETERMINISTIC")
+    assert r_det.status_code == 200
+    det_items = r_det.json()["items"]
+    assert len(det_items) >= 10
+    assert all(p["policy_category"] != "SUPPORT" for p in det_items)
+
+    # 3. Support Policy without tagged_deterministic_policy_code is rejected (422)
+    r_bad = client.post(
+        f"/api/cms/v1/programs/{acc.program_id}/policies",
+        json={
+            "policy_code": "SUPPORT_NO_TAG",
+            "policy_category": "SUPPORT",
+            "policy_name": "Invalid Untagged Support Policy",
+            "rules": {
+                "policy_setup_type": "SUPPORT",
+                "applies_to_category": "COMPLAINT",
+                "catalogue_code": "BUREAU_DISPUTE",
+                "agent_instructions": "Missing deterministic tag.",
+            },
+        },
+        headers={"X-Actor": "product.maker"},
+    )
+    assert r_bad.status_code == 422
+
+    # 4. Create Support Policy tagged to existing deterministic policy -> DRAFT (NOT accessible to agents yet!)
+    r_create = client.post(
+        f"/api/cms/v1/programs/{acc.program_id}/policies",
+        json={
+            "policy_code": "SUPPORT_BUREAU_DISPUTE",
+            "policy_category": "SUPPORT",
+            "policy_name": "Support Policy: Bureau Dispute Handling",
+            "rules": {
+                "policy_setup_type": "SUPPORT",
+                "applies_to_category": "COMPLAINT",
+                "catalogue_code": "BUREAU_DISPUTE",
+                "tagged_deterministic_policy_code": "DELINQUENCY_BLOCK_CODE_V1",
+                "agent_instructions": "Ask for the exact reporting month and bureau name before logging BUREAU_DISPUTE.",
+            },
+        },
+        headers={"X-Actor": "product.maker"},
+    )
+    assert r_create.status_code == 201
+    pol_id = r_create.json()["policy_id"]
+    assert r_create.json()["status"] == "DRAFT"
+
+    # Before Checker activation: NOT in agent instructions!
+    brief_before = build_program_policy_brief(acc.account_id)
+    assert "Bureau Dispute Handling" not in brief_before
+
+    # After Checker activation: accessible to agents!
+    r_act = client.post(
+        f"/api/cms/v1/policies/{pol_id}/activate",
+        headers={"X-Actor": "product.checker"},
+    )
+    assert r_act.status_code == 200
+
+    brief = build_program_policy_brief(acc.account_id)
+    assert "ACTIVE SUPPORT POLICIES (AGENT INSTRUCTIONS)" in brief
+    assert "Bureau Dispute Handling" in brief
+    assert "Ask for the exact reporting month and bureau name" in brief
+
+
+def test_program_and_policy_maker_checker_team_permissions(client, session, monkeypatch):
+    from cms.core import config
+    from cms.services.rbac import RbacService
+
+    rbac = RbacService(session)
+    rbac.ensure_defaults()
+    session.commit()
+
+    # Verify team-inherited Maker & Checker permissions
+    maker = rbac.user_by_code("product.maker")
+    checker = rbac.user_by_code("product.checker")
+    maker_perms = rbac.serialize_user(maker)["permissions"]
+    checker_perms = rbac.serialize_user(checker)["permissions"]
+
+    assert maker_perms["programs"]["features"]["create_program"] is True
+    assert maker_perms["programs"]["features"]["activate_program"] is False
+    assert maker_perms["policies"]["features"]["create_policy"] is True
+    assert maker_perms["policies"]["features"]["activate_policy"] is False
+
+    assert checker_perms["programs"]["features"]["create_program"] is False
+    assert checker_perms["programs"]["features"]["activate_program"] is True
+    assert checker_perms["policies"]["features"]["create_policy"] is False
+    assert checker_perms["policies"]["features"]["activate_policy"] is True
+
+    # Enable server-side RBAC enforcement
+    monkeypatch.setattr(config, "settings", config.Settings(enforce_rbac=True))
+    import cms.core.security as sec
+    monkeypatch.setattr(sec, "settings", config.settings)
+
+    cid = client.get("/api/cms/v1/clients", headers={"X-Actor": "admin"}).json()["items"][0]["client_id"]
+    pid = client.get("/api/cms/v1/products", headers={"X-Actor": "admin"}).json()["items"][0]["product_id"]
+
+    # Checker cannot draft a new program
+    r_forbid = client.post("/api/cms/v1/programs", json={
+        "client_id": cid, "product_id": pid, "programme_code": "MC_TEST_1",
+        "program_name": "Maker Checker Card", "default_bill_type": "STANDARD_MAD_TAD",
+    }, headers={"X-Actor": "product.checker"})
+    assert r_forbid.status_code == 403
+
+    # Maker drafts a new program -> DRAFT
+    r_draft = client.post("/api/cms/v1/programs", json={
+        "client_id": cid, "product_id": pid, "programme_code": "MC_TEST_1",
+        "program_name": "Maker Checker Card", "default_bill_type": "STANDARD_MAD_TAD",
+    }, headers={"X-Actor": "product.maker"})
+    assert r_draft.status_code == 201
+    prog = r_draft.json()
+    assert prog["status"] == "DRAFT"
+    assert prog["created_by"] == "product.maker"
+
+    # Maker cannot activate it (lacks Checker permission)
+    r_m_act = client.post(
+        f"/api/cms/v1/programs/{prog['program_id']}/activate",
+        headers={"X-Actor": "product.maker"},
+    )
+    assert r_m_act.status_code == 403
+
+    # Checker approves & activates -> ACTIVE
+    r_c_act = client.post(
+        f"/api/cms/v1/programs/{prog['program_id']}/activate",
+        headers={"X-Actor": "product.checker"},
+    )
+    assert r_c_act.status_code == 200
+    assert r_c_act.json()["status"] == "ACTIVE"
+    assert r_c_act.json()["approved_by"] == "product.checker"

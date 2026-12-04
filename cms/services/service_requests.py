@@ -21,6 +21,33 @@ from cms.services.teams import TeamService
 RESOLUTIONS = ("APPROVED", "REJECTED", "ANSWERED", "RESOLVED", "WITHDRAWN")
 
 
+def _truthy(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "enable", "enabled")
+    return bool(value)
+
+
+def next_variant(path: list[dict], current: str | None, requested: str | None) -> dict:
+    """The variant a card moves to: the requested one if it is above the current
+    variant on the path, otherwise the next one up."""
+    codes = [str(v.get("variant")).upper() for v in path]
+    cur = codes.index(str(current or "").upper()) if str(current or "").upper() in codes else -1
+    if requested:
+        req = str(requested).upper()
+        if req not in codes:
+            raise Conflict("unknown card variant", code="UNKNOWN_VARIANT",
+                           details={"requested": req, "path": codes})
+        if codes.index(req) <= cur:
+            raise Conflict("a card can only move up the upgrade path",
+                           code="NOT_AN_UPGRADE",
+                           details={"current": current, "requested": req})
+        return path[codes.index(req)]
+    if cur + 1 >= len(path):
+        raise Conflict("the card is already on the top variant", code="TOP_VARIANT",
+                       details={"current": current})
+    return path[cur + 1]
+
+
 class ServiceRequestService:
     def __init__(self, session: Session):
         self.session = session
@@ -95,9 +122,69 @@ class ServiceRequestService:
                 self.session.flush()
         return request
 
+    def _upgrade_card(self, request: ServiceRequest, params: dict, reason: str) -> dict:
+        from cms.models import Card
+        from cms.services.cards import CardService
+        from cms.services.sr_policy import upgrade_path
+
+        account = self.session.get(Account, request.account_id)
+        path = upgrade_path(self.session, account.program_id)
+        card = self.session.get(Card, params.get("card_id") or "")
+        if not card or card.account_id != account.account_id:
+            raise NotFound("card not found on this account",
+                           details={"card_id": params.get("card_id")})
+        target = next_variant(path, card.card_variant, params.get("target_variant"))
+        cards = CardService(self.session)
+        new_card = cards.issue(account.account_id, category=card.card_category,
+                               network=card.card_network,
+                               customer_name=card.card_customer_name)
+        for field in ("domestic_atm", "domestic_pos", "domestic_ecom", "domestic_contactless",
+                      "international_atm", "international_pos", "international_ecom",
+                      "international_contactless", "upi_enabled"):
+            setattr(new_card, field, getattr(card, field))
+        new_card.card_variant = target["variant"]
+        new_card.replaced_card_id = card.card_id
+        new_card.replacement_reason = f"Upgrade {card.card_variant} -> {target['variant']}"
+        old_variant = card.card_variant
+        card.card_status = "REPLACED"
+        card.replacement_reason = f"Upgraded to {target['variant']}: {reason}"[:120]
+        self.session.flush()
+        return {"executed": "CARD_UPGRADE", "from_variant": old_variant,
+                "to_variant": target["variant"], "variant_name": target.get("name"),
+                "annual_fee_paise": target.get("annual_fee_paise"),
+                "old_card_last_four": card.card_last_four_digits,
+                "new_card_id": new_card.card_id,
+                "new_card_last_four": new_card.card_last_four_digits}
+
     def _validate_create(self, account: Account, code: str, params: dict) -> None:
         from cms.models import (AccountLimits, Authorisation, Card, FeeCharge,
                                 LedgerEntry, Settlement)
+
+        if code == "DOMESTIC_INTL_USAGE":
+            scope = str(params.get("scope") or "").upper()
+            if scope not in ("DOMESTIC", "INTERNATIONAL"):
+                raise Conflict("scope must be DOMESTIC or INTERNATIONAL",
+                               code="BAD_USAGE_SCOPE", details={"scope": params.get("scope")})
+            params["scope"] = scope
+            params["enabled"] = _truthy(params.get("enabled", True))
+        if code == "CARD_UPGRADE":
+            from cms.services.sr_policy import upgrade_path
+
+            path = upgrade_path(self.session, account.program_id)
+            if not path:
+                raise Conflict("this program has no card upgrade path",
+                               code="NO_UPGRADE_PATH")
+            card = (self.session.get(Card, params["card_id"]) if params.get("card_id") else
+                    self.session.scalar(select(Card).where(
+                        Card.account_id == account.account_id,
+                        Card.card_status.in_(("ACTIVATED", "ISSUED", "TEMP_BLOCKED")))
+                        .order_by(Card.created_at.desc()).limit(1)))
+            if not card or card.account_id != account.account_id:
+                raise NotFound("no active card to upgrade on this account")
+            target = next_variant(path, card.card_variant, params.get("target_variant"))
+            params["card_id"] = card.card_id
+            params["from_variant"] = card.card_variant
+            params["target_variant"] = target["variant"]
 
         if code == "FEE_WAIVER" and params.get("fee_charge_id"):
             fee = self.session.get(FeeCharge, params["fee_charge_id"])
@@ -253,6 +340,17 @@ class ServiceRequestService:
                                    code="SURPLUS_EXCEEDED",
                                    details={"surplus_paise": available,
                                             "requested_paise": amt})
+
+        if code == "BILLING_CYCLE_CHANGE":
+            raw_day = params.get("preferred_cycle_day")
+            if raw_day is None:
+                raise Conflict("preferred_cycle_day (1-28) is required",
+                               code="CYCLE_DAY_REQUIRED")
+            day = int(raw_day)
+            if day < 1 or day > 28:
+                raise Conflict("preferred_cycle_day must be between 1 and 28",
+                               code="INVALID_CYCLE_DAY",
+                               details={"preferred_cycle_day": day})
 
     def assign(self, request_id: str, *, team_id: str, actor: str
               ) -> ServiceRequest:
@@ -657,6 +755,51 @@ class ServiceRequestService:
             self.session.flush()
             return {"executed": "UPI_HANDLE_TOGGLE", "enabled": enabled,
                     "updated_handles": [h.vpa for h in handles]}
+        if code == "CARD_UPGRADE":
+            return self._upgrade_card(request, params, reason)
+        if code == "DOMESTIC_INTL_USAGE" and params.get("scope"):
+            from cms.models import Card
+
+            scope = str(params["scope"]).upper()
+            enabled = _truthy(params.get("enabled", True))
+            prefix = "domestic" if scope == "DOMESTIC" else "international"
+            stmt = select(Card).where(Card.account_id == request.account_id,
+                                      Card.card_status.notin_(
+                                          ("PERM_BLOCKED", "REPLACED", "CLOSED", "EXPIRED")))
+            if params.get("card_id"):
+                stmt = stmt.where(Card.card_id == params["card_id"])
+            cards = list(self.session.scalars(stmt))
+            if not cards:
+                raise NotFound("no usable card on this account",
+                               details={"card_id": params.get("card_id")})
+            for card in cards:
+                for ch in ("atm", "pos", "ecom", "contactless"):
+                    setattr(card, f"{prefix}_{ch}", enabled)
+            self.session.flush()
+            return {"executed": "DOMESTIC_INTL_USAGE", "scope": scope, "enabled": enabled,
+                    "cards": [c.card_last_four_digits for c in cards],
+                    "channels": ["ATM", "POS", "ONLINE", "CONTACTLESS"]}
+        if code == "STATEMENT_RETRIGGER":
+            from cms.models import Bill
+            from cms.services.communications import CommunicationService
+
+            if params.get("bill_id"):
+                bill = self.session.get(Bill, params["bill_id"])
+            else:
+                bill = self.session.scalar(
+                    select(Bill).where(Bill.account_id == request.account_id)
+                    .order_by(Bill.statement_date.desc()).limit(1))
+            if not bill or bill.account_id != request.account_id:
+                raise NotFound("no statement found on this account",
+                               details={"bill_id": params.get("bill_id")})
+            comm = CommunicationService(self.session).email_statement(
+                bill, trigger="RETRIGGER", actor=actor_user_id)
+            return {"executed": "STATEMENT_RETRIGGER",
+                    "communication_id": comm.communication_id,
+                    "bill_id": bill.bill_id,
+                    "statement_date": bill.statement_date.isoformat(),
+                    "emailed_to": comm.recipient,
+                    "delivery_status": comm.delivery_status}
         if code == "NOC_CLOSURE_CERTIFICATE":
             from cms.services.ledger import LedgerService
 
@@ -778,6 +921,33 @@ class ServiceRequestService:
                 approval_ref=request.service_request_id)
             return {"executed": "EXCESS_INTEREST_CHARGED", "waiver_id": w.waiver_id,
                     "voucher_id": w.voucher_id}
+        if code == "BILLING_CYCLE_CHANGE" and params.get("preferred_cycle_day") is not None:
+            from datetime import date as _date
+            from cms.core import clock
+            from cms.services.cycles import CycleService
+
+            day = int(params["preferred_cycle_day"])
+            account = self.session.get(Account, request.account_id)
+            cycle = CycleService(self.session).current(account)
+            prev_end = cycle.period_end
+            ref = max(clock.today(), cycle.period_start)
+            year, month = ref.year, ref.month
+            candidate = _date(year, month, day)
+            if candidate <= ref:
+                month += 1
+                if month > 12:
+                    month = 1
+                    year += 1
+                candidate = _date(year, month, day)
+            cycle.period_end = candidate
+            self.session.flush()
+            return {
+                "executed": "BILLING_CYCLE_CHANGE",
+                "billing_cycle_id": cycle.billing_cycle_id,
+                "previous_period_end": prev_end.isoformat(),
+                "new_period_end": candidate.isoformat(),
+                "preferred_cycle_day": day,
+            }
         if code == "BLOCK_CODE_DISPUTE" and params.get("applied_block_code_id"):
             from cms.services.blockcodes import BlockCodeService
 

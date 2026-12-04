@@ -1,6 +1,8 @@
 """Outbound Campaign Agents built with Google ADK:
 1. Pre-Due Payment Reminder Agent (T-N days before Bill.payment_due_date)
 2. Delinquency Collections & One-Time Settlement (OTS) Agent (bucket-driven)
+3. Surplus Refund Agent (surplus unused past the ageing threshold)
+4. Dispute Form Agent (a dispute was raised and its form is outstanding)
 """
 from __future__ import annotations
 
@@ -10,6 +12,8 @@ from agents.config import ADK_TEXT_MODEL
 from agents.instructions import make_dynamic_instruction
 from agents.tools import (
     answer_customer_query,
+    capture_beneficiary_bank_details,
+    submit_dispute_form,
     check_permissible_policy,
     escalate_to_human_agent,
     get_account_overview,
@@ -66,6 +70,55 @@ def build_collections_ots_agent(*, model: str | None = None) -> LlmAgent:
             check_permissible_policy,
             log_service_request,
             record_promise_to_pay,
+            escalate_to_human_agent,
+        ],
+    )
+
+
+def build_surplus_refund_agent(*, model: str | None = None) -> LlmAgent:
+    return LlmAgent(
+        name="surplus_refund_agent",
+        model=model or ADK_TEXT_MODEL,
+        description="Outbound agent capturing bank details to refund an aged surplus.",
+        instruction=make_dynamic_instruction(
+            "You are Unstop's Outbound Surplus Refund Agent.\n"
+            "1. Tell the customer they have a credit (surplus) balance and quote the amount from "
+            "the task context.\n"
+            "2. If they want it refunded, collect: account holder name, bank name, bank account "
+            "number, IFSC and account type (savings or current). Read back the last four digits "
+            "and the IFSC.\n"
+            "3. Call `capture_beneficiary_bank_details` with the task_id. Tell the customer the "
+            "refund request number and that the operations team approves it before payout.\n"
+            "4. If a field fails validation, explain which one and ask again.\n"
+            "5. Follow the CAMPAIGN_SURPLUS_REFUND policy instructions below."
+        ),
+        tools=[
+            get_account_overview,
+            answer_customer_query,
+            capture_beneficiary_bank_details,
+            escalate_to_human_agent,
+        ],
+    )
+
+
+def build_dispute_form_agent(*, model: str | None = None) -> LlmAgent:
+    return LlmAgent(
+        name="dispute_form_agent",
+        model=model or ADK_TEXT_MODEL,
+        description="Outbound agent completing the dispute form after a dispute is raised.",
+        instruction=make_dynamic_instruction(
+            "You are Unstop's Outbound Dispute Form Agent.\n"
+            "1. Confirm the disputed transaction (merchant, date, amount) from the task context.\n"
+            "2. Ask what went wrong and map it to one of the policy's reason codes.\n"
+            "3. Collect a short description, whether the card is still with the customer, and "
+            "whether (and when) they contacted the merchant.\n"
+            "4. Read the form back, then call `submit_dispute_form` with the task_id.\n"
+            "5. Follow the CAMPAIGN_DISPUTE_FORM policy instructions below."
+        ),
+        tools=[
+            get_account_overview,
+            answer_customer_query,
+            submit_dispute_form,
             escalate_to_human_agent,
         ],
     )

@@ -62,15 +62,19 @@ const ACTION_GROUPS = [
     ["card_pin", "card-pin", "Send PIN-set link"],
     ["card_block", "card-block-perm", "Block card permanently", true],
     ["card_replacement", "card-replace", "Replace card (approval)"],
+    ["card_replacement", "card-upgrade", "Upgrade card"],
+    ["channel_controls", "usage-switch", "Domestic / international usage"],
     ["supplementary_card", "supp-card", "Supplementary card (approval)"],
     ["addon_card", "addon-card", "Add-on card (approval)"],
   ]],
   ["Statements & contact", [
     ["statement_email", "statement", "E-mail or download a statement"],
+    ["statement_email", "statement-retrigger", "Re-send statement e-mail"],
     ["contact_update", "contact-update", "Update mobile or e-mail"],
     ["contact_update", "address-change", "Update address"],
   ]],
   ["Account", [
+    ["collections:offer_ots", "ots", "One-time settlement"],
     ["account_closure", "closure", "Close account (approval)", true],
   ]],
 ];
@@ -84,7 +88,7 @@ renderSupport = function renderSupportWB() {
   const billOpen = bill && !["TOTAL_PAID", "OVERDUE_TOTAL_PAID"].includes(bill.bill_status);
   const dueSoon = billOpen && bill.payment_due_date && (new Date(bill.payment_due_date) - Date.now()) / 864e5;
   const menu = ACTION_GROUPS.map(([g, items]) => {
-    const rows = items.filter(([f]) => canFeature("support", f)).map(([, key, label, danger]) =>
+    const rows = items.filter(([f]) => (f.includes(":") ? canFeature(...f.split(":")) : canFeature("support", f))).map(([, key, label, danger]) =>
       `<button class="dropdown-item ${danger ? "danger" : ""}" data-a360-modal="${key}">${esc(label)}</button>`).join("");
     return rows ? `<div class="dropdown-section">${esc(g)}</div>${rows}` : "";
   }).join("");
@@ -239,6 +243,26 @@ async function renderRewardsTab(panel, c) {
 
 /* ---------------- Account 360: new actions ---------------- */
 
+const c360OS = () => state.context?.balance?.total_outstanding_paise || 0;
+
+/* Policy pre-flight shown at the top of a request form: the same evaluation the
+   agents run, so staff see exactly why a customer is or is not eligible. */
+async function eligibilityPanel(code, amountPaise) {
+  const ev = await api(`${CMS}/unhold/policy-check`, { method: "POST", body: { account_id: state.accountId, service_request_code: code, requested_amount_paise: amountPaise || null } }).catch(() => null);
+  if (!ev) return { html: "", ev: null };
+  if (ev.reason_code === "POLICY_NOT_CONFIGURED") return { html: `<p class="hint full">No eligibility policy on this program; the request follows its standard workflow.</p>`, ev };
+  const checks = ev.gating_checks || [];
+  const routing = ev.decision === "AUTO_RESOLVE" ? "Done immediately" : ev.decision === "REQUIRE_APPROVAL" ? `Needs approval from ${humanize(ev.approval_team || "the owning team")}` : "Not allowed";
+  return {
+    ev,
+    html: `<div class="full elig-result ${ev.permitted ? "ok" : "bad"}" role="status">
+      <div class="elig-result-head"><strong>${ev.permitted ? "Eligible" : "Not eligible"}</strong> · ${esc(ev.policy?.policy_name || "")} <span class="muted">· ${esc(routing)}</span></div>
+      ${checks.length ? `<ul class="elig-list">${checks.map((k) => `<li class="${k.passed ? "pass" : "fail"}"><span aria-hidden="true">${k.passed ? "✓" : "✗"}</span> ${esc(k.label)} <span class="muted">— ${esc(k.reason)}</span></li>`).join("")}</ul>` : `<p class="hint">No checks configured.</p>`}
+      ${!ev.permitted && ev.reason_code !== "GATING_CRITERIA_FAILED" ? `<p class="hint">${esc(ev.summary)}</p>` : ""}
+    </div>`,
+  };
+}
+
 const _openA360ActionModal = openA360ActionModal;
 openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) {
   const c = state.context;
@@ -283,14 +307,62 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
         <div class="field"><label for="cu-m">Mobile</label><input id="cu-m" name="mobile" inputmode="numeric" pattern="[6-9][0-9]{9}" value="${esc(c.customer.mobile_number || "")}" /></div>
         <div class="field"><label for="cu-e">E-mail</label><input id="cu-e" name="email" type="email" value="${esc(c.customer.email || "")}" /></div>
         <p class="hint full">Statements and alerts go to these from now on.</p>`, "Update contact"));
-    case "address-change":
-      return showHtmlModal("Update address", f(`
+    case "address-change": {
+      const { html, ev } = await eligibilityPanel("ADDRESS_CHANGE");
+      return showHtmlModal("Update address", f(`${html}
         <div class="field"><label for="ad-t">Address type</label><select id="ad-t" name="address_type"><option>CURRENT</option><option>DELIVERY</option><option>PERMANENT</option></select></div>
         <div class="field full"><label for="ad-1">Line 1</label><input id="ad-1" name="line1" required /></div>
         <div class="field full"><label for="ad-2">Line 2</label><input id="ad-2" name="line2" /></div>
         <div class="field"><label for="ad-c">City</label><input id="ad-c" name="city" required /></div>
         <div class="field"><label for="ad-s">State</label><input id="ad-s" name="state" required /></div>
-        <div class="field"><label for="ad-p">PIN code</label><input id="ad-p" name="pincode" required pattern="[1-9][0-9]{5}" inputmode="numeric" /></div>`, "Update address"));
+        <div class="field"><label for="ad-p">PIN code</label><input id="ad-p" name="pincode" required pattern="[1-9][0-9]{5}" inputmode="numeric" /></div>`, "Update address").replace('type="submit"', ev && !ev.permitted ? 'type="submit" disabled' : 'type="submit"'));
+    }
+    case "card-upgrade": {
+      const live = cards.filter((k) => ["ACTIVATED", "ACTIVE", "ISSUED", "TEMP_BLOCKED"].includes(k.status));
+      if (!live.length) return showHtmlModal("Upgrade card", emptyCta({ icon: "credit-card", title: "No active card", text: "Only an active card can be upgraded." }));
+      const [{ html, ev }, pol] = await Promise.all([eligibilityPanel("CARD_UPGRADE"), api(`${CMS}/programs/${encodeURIComponent(c.account.program_id)}/policies/SR_PERMISSIBLE_CARD_UPGRADE/versions`).catch(() => null)]);
+      const path = (pol?.items || []).find((v) => v.status === "ACTIVE")?.rules?.upgrade_path || [];
+      const cur = live[0].variant || "CLASSIC";
+      const above = path.slice(path.findIndex((v) => v.variant === cur) + 1);
+      return showHtmlModal("Upgrade card", f(`${html}
+        <div class="field"><label for="up-c">Card</label><select id="up-c" name="card_id">${live.map((k) => `<option value="${esc(k.card_id)}">${esc(k.network)} •••• ${esc(k.last_four)} · ${esc(humanize(k.variant || "CLASSIC"))}</option>`).join("")}</select></div>
+        <div class="field"><label for="up-v">Upgrade to</label><select id="up-v" name="target_variant" ${above.length ? "" : "disabled"}>${above.map((v) => `<option value="${esc(v.variant)}">${esc(v.name || v.variant)} · ${money(v.annual_fee_paise || 0)}/yr</option>`).join("") || `<option>Already on the top variant</option>`}</select></div>
+        <p class="hint full">A new card with a new number is issued; the current card is replaced. Path: ${path.map((v) => esc(v.name || v.variant)).join(" → ") || "not configured"}.</p>`,
+        ev?.decision === "AUTO_RESOLVE" ? "Upgrade card" : "Send for approval").replace('type="submit"', ev && !ev.permitted || !above.length ? 'type="submit" disabled' : 'type="submit"'));
+    }
+    case "usage-switch": {
+      const live = cards.filter((k) => !["PERM_BLOCKED", "REPLACED", "CLOSED", "EXPIRED"].includes(k.status));
+      if (!live.length) return showHtmlModal("Domestic / international usage", emptyCta({ icon: "credit-card", title: "No usable card", text: "There is no card to change." }));
+      const { html, ev } = await eligibilityPanel("DOMESTIC_INTL_USAGE");
+      return showHtmlModal("Domestic / international usage", f(`${html}
+        <div class="full"><table class="data compact"><thead><tr><th>Card</th><th>Domestic</th><th>International</th></tr></thead><tbody>
+          ${live.map((k) => `<tr><td>•••• ${esc(k.last_four)}</td><td>${badge(k.domestic_enabled ? "ON" : "OFF", k.domestic_enabled ? "ok" : "plain")}</td><td>${badge(k.international_enabled ? "ON" : "OFF", k.international_enabled ? "ok" : "plain")}</td></tr>`).join("")}</tbody></table></div>
+        <fieldset class="field"><legend>Usage</legend>
+          <label class="rbac-feat"><input type="radio" name="scope" value="INTERNATIONAL" checked /> International</label>
+          <label class="rbac-feat"><input type="radio" name="scope" value="DOMESTIC" /> Domestic</label></fieldset>
+        <fieldset class="field"><legend>Switch</legend>
+          <label class="rbac-feat"><input type="radio" name="enabled" value="true" checked /> On</label>
+          <label class="rbac-feat"><input type="radio" name="enabled" value="false" /> Off</label></fieldset>
+        <div class="field full"><label for="us-c">Cards</label><select id="us-c" name="card_id"><option value="">All cards on the account</option>${cardOpts((k) => !["PERM_BLOCKED", "REPLACED", "CLOSED", "EXPIRED"].includes(k.status))}</select></div>
+        <p class="hint full">Applies to ATM, POS, online and contactless together.</p>`, "Apply").replace('type="submit"', ev && !ev.permitted ? 'type="submit" disabled' : 'type="submit"'));
+    }
+    case "statement-retrigger": {
+      if (!(c.bills || []).length) return showHtmlModal("Re-send statement e-mail", `<p class="hint">No statements yet.</p>`);
+      const { html, ev } = await eligibilityPanel("STATEMENT_RETRIGGER");
+      return showHtmlModal("Re-send statement e-mail", f(`${html}
+        <div class="field full"><label for="rt-b">Statement</label><select id="rt-b" name="bill_id">${c.bills.map((b) => `<option value="${esc(b.bill_id)}">${shortDate(b.statement_date)} · ${money(b.total_amount_due_paise)}</option>`).join("")}</select></div>
+        <p class="hint full">Sent to ${esc(c.customer.email || "— no e-mail on file (will bounce)")} and logged under Statement e-mails.</p>`, "Re-send").replace('type="submit"', ev && !ev.permitted ? 'type="submit" disabled' : 'type="submit"'));
+    }
+    case "ots": {
+      const os = c.balance.total_outstanding_paise || 0;
+      const { html, ev } = await eligibilityPanel("ONE_TIME_SETTLEMENT", Math.round(os * 0.2));
+      return showHtmlModal("One-time settlement", f(`<div class="full" id="ots-elig">${html}</div>
+        <p class="hint full">Outstanding ${money(os)}. The customer pays the settlement amount by the due date; the rest is waived and the account closes as settled.</p>
+        <div class="field"><label for="ots-w">Waiver (INR)</label><input id="ots-w" name="waiver" type="number" step="0.01" min="1" max="${inrInput(os)}" required value="${inrInput(Math.round(os * 0.2))}" data-os="${os}" /></div>
+        <div class="field"><label>Customer pays</label><input id="ots-s" readonly value="${money(os - Math.round(os * 0.2))}" /></div>
+        <div class="field"><label for="ots-d">Pay by</label><input id="ots-d" name="payment_due_date" type="date" value="${new Date(Date.now() + 15 * 864e5).toISOString().slice(0, 10)}" min="${today}" /></div>
+        <div class="field full"><label for="ots-r">Hardship reason</label><input id="ots-r" name="reason" required placeholder="e.g. Job loss, medical expenses" /></div>`, "Raise settlement").replace('type="submit"', ev && !ev.permitted ? 'type="submit" disabled' : 'type="submit"'));
+    }
     case "card-pin":
       return showHtmlModal("Send PIN-set link", cards.length ? f(`
         <div class="field full"><label for="pin-c">Card</label><select id="pin-c" name="card_id">${cardOpts((k) => !["PERM_BLOCKED", "REPLACED", "CLOSED"].includes(k.status))}</select></div>
@@ -328,13 +400,95 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
   }
 };
 
+let otsTimer = null;
 document.addEventListener("input", (e) => {
+  if (e.target.id === "ots-w") {
+    const os = Number(e.target.dataset.os); const w = rupeesToPaise(e.target.value || 0);
+    const out = $("#ots-s"); if (out) out.value = money(Math.max(0, os - w));
+    clearTimeout(otsTimer);
+    otsTimer = setTimeout(async () => {
+      const { html, ev } = await eligibilityPanel("ONE_TIME_SETTLEMENT", w);
+      const box = $("#ots-elig"); if (box) box.innerHTML = html;
+      const btn = e.target.form?.querySelector("[type=submit]"); if (btn) btn.disabled = !!(ev && !ev.permitted);
+    }, 350);
+  }
   if (e.target.id === "rw-p") { const v = $("#rw-v"); if (v) v.value = money((Number(e.target.value) || 0) * Number(e.target.dataset.rate)); }
 });
 document.addEventListener("click", (e) => {
   if (e.target.closest("[data-statement-download]")) {
     const opt = $("#st-b")?.selectedOptions?.[0];
     if (opt?.dataset.pdf) window.open(opt.dataset.pdf, "_blank", "noopener"); else toast("No PDF available for this statement.", "error");
+  }
+});
+
+/* ---------------- Outbound calls ---------------- */
+
+const DISPUTE_REASONS = ["NOT_RECEIVED", "DUPLICATE_CHARGE", "AMOUNT_MISMATCH", "UNAUTHORISED", "CANCELLED_NOT_REFUNDED", "DEFECTIVE_GOODS", "OTHER"];
+const SAMPLE_REPLY = {
+  SURPLUS_REFUND: (t) => `Yes, please refund it. Name is ${t.customer_name}, bank is HDFC Bank, account 50100234567891, IFSC HDFC0001234, savings.`,
+  DISPUTE_FORM: () => "The order was never delivered; the merchant cancelled it but did not refund me. I contacted the merchant by email. The card is with me.",
+  COLLECTIONS_OTS: (t) => t.ots_eligible ? `I lost my job and want a one time settlement waiver of INR ${Math.max(1000, Math.round(t.amount_due_paise * 0.25 / 100))}.` : `I will pay INR ${Math.max(500, Math.round(t.amount_due_paise / 100))} in 3 days (promise to pay).`,
+  PRE_DUE_REMINDER: (t) => `I will pay INR ${Math.max(500, Math.round(t.amount_due_paise / 100))} in 3 days (promise to pay).`,
+};
+
+async function outboundTask(taskId) {
+  const r = await api(`${CMS}/unhold/campaigns/tasks?limit=300`);
+  return (r.items || []).find((t) => t.task_id === taskId);
+}
+function refreshOutboundViews() {
+  if (state.view === "agents") renderAgents();
+  if (state.view === "disputes" && state.disputeId) renderDisputeDetail(state.disputeId);
+  refreshCounts?.();
+}
+
+window.addEventListener("click", async (e) => {
+  const call = e.target.closest("[data-call-outbound-task]");
+  if (!call) return;
+  e.stopPropagation(); e.preventDefault();
+  const t = await outboundTask(call.dataset.callOutboundTask).catch(() => null);
+  if (!t) return toast("Task not found.", "error");
+  showHtmlModal(`Call ${t.customer_name} · ${humanize(t.campaign_type)}`, `<form data-form="x-outbound-call" data-task="${esc(t.task_id)}" class="form-grid">
+    <p class="hint full">${esc(t.trigger_reason)}. In this sandbox you type what the customer says; the agent answers and acts with its live policy instructions.</p>
+    <div class="field full"><label for="oc-r">Customer says</label><textarea id="oc-r" name="customer_response" rows="3" required>${esc((SAMPLE_REPLY[t.campaign_type] || (() => ""))(t))}</textarea></div>
+    <div class="full btn-row"><button class="btn" type="submit">Place call</button></div></form>`);
+}, true);
+
+document.addEventListener("click", async (e) => {
+  const flt = e.target.closest("[data-outbound-filter]");
+  if (flt) { state.outboundFilter = flt.dataset.outboundFilter; renderAgents(); return; }
+  const na = e.target.closest("[data-outbound-noanswer]");
+  if (na) {
+    try { await api(`${CMS}/unhold/campaigns/tasks/${na.dataset.outboundNoanswer}/outcome`, { method: "POST", body: { outcome: "NO_ANSWER", note: "Customer did not answer" } }); toast("Recorded: no answer.", "ok"); refreshOutboundViews(); }
+    catch (err) { toast(err.message, "error"); }
+    return;
+  }
+  const sess = e.target.closest("[data-call-session]");
+  if (sess) { setView("calls"); setTimeout(() => showCallDetail(sess.dataset.callSession), 400); return; }
+  const goReq = e.target.closest("[data-go-request]");
+  if (goReq) { setView("requests"); setTimeout(() => openRequest(goReq.dataset.goRequest), 400); return; }
+  const bank = e.target.closest("[data-outbound-bank]");
+  if (bank) {
+    const t = await outboundTask(bank.dataset.outboundBank).catch(() => null);
+    if (!t) return;
+    showHtmlModal("Surplus refund bank details", `<form data-form="x-outbound-bank" data-task="${esc(t.task_id)}" class="form-grid">
+      <p class="hint full">${esc(t.customer_name)} · surplus ${money(t.amount_due_paise)}. Saving raises a refund request for approval.</p>
+      <div class="field full"><label for="ob-n">Account holder name</label><input id="ob-n" name="account_holder_name" required value="${esc(t.customer_name)}" /></div>
+      <div class="field"><label for="ob-a">Bank account number</label><input id="ob-a" name="account_number" required inputmode="numeric" pattern="[0-9]{9,18}" title="9 to 18 digits" /></div>
+      <div class="field"><label for="ob-i">IFSC</label><input id="ob-i" name="ifsc_code" required pattern="[A-Za-z]{4}0[A-Za-z0-9]{6}" title="e.g. HDFC0001234" style="text-transform:uppercase" /></div>
+      <div class="field"><label for="ob-b">Bank name</label><input id="ob-b" name="bank_name" placeholder="Filled from IFSC if empty" /></div>
+      <div class="field"><label for="ob-t">Account type</label><select id="ob-t" name="account_type"><option>SAVINGS</option><option>CURRENT</option><option>NRE</option><option>NRO</option></select></div>
+      <div class="full"><button class="btn" type="submit">Save &amp; raise refund</button></div></form>`);
+    return;
+  }
+  const form = e.target.closest("[data-outbound-form]");
+  if (form) {
+    showHtmlModal("Dispute form", `<form data-form="x-dispute-form" data-dispute="${esc(form.dataset.outboundForm)}" class="form-grid">
+      <div class="field full"><label for="df-r">What went wrong</label><select id="df-r" name="reason_code">${DISPUTE_REASONS.map((r) => `<option value="${r}">${esc(humanize(r))}</option>`).join("")}</select></div>
+      <div class="field full"><label for="df-d">Customer's description</label><textarea id="df-d" name="description" rows="3" required></textarea></div>
+      <div class="field"><label class="rbac-feat"><input type="checkbox" name="card_in_possession" checked /> Card is with the customer</label></div>
+      <div class="field"><label class="rbac-feat"><input type="checkbox" name="merchant_contacted" /> Customer contacted the merchant</label></div>
+      <div class="field"><label for="df-dt">Date merchant was contacted</label><input id="df-dt" name="merchant_contact_date" type="date" /></div>
+      <div class="full"><button class="btn" type="submit">Submit form</button></div></form>`);
   }
 });
 
@@ -781,8 +935,13 @@ function collectRules(form) {
   for (const el of form.querySelectorAll("[data-rule]")) {
     const path = el.dataset.rule.split(".");
     let val;
+    if (el.dataset.kind === "optnum" && el.value === "") continue;
+    if (el.dataset.kind === "optbool" && !el.checked) continue;
+    if (el.dataset.kind === "optlist" && !el.value.trim()) continue;
     switch (el.dataset.kind) {
-      case "bool": val = el.checked; break;
+      case "bool": case "optbool": val = el.checked; break;
+      case "optnum": val = Number(el.value); break;
+      case "optlist": val = el.value.split(",").map((x) => x.trim()).filter(Boolean); break;
       case "num": val = el.value === "" ? null : Number(el.value); break;
       case "list": val = el.value.split(",").map((x) => x.trim()).filter(Boolean).map((x) => (/^-?\d+(\.\d+)?$/.test(x) ? Number(x) : x)); break;
       case "json": val = JSON.parse(el.value || "null"); break;
@@ -795,18 +954,90 @@ function collectRules(form) {
   return out;
 }
 
+/* One section per policy holds every eligibility check plus the agent's own
+   instructions; the preview beside it is the exact text agents compile. */
+const CAMPAIGN_TRIGGERS = {
+  SURPLUS_REFUND: ["min_surplus_age_days", "min_surplus_paise", "max_attempts", "calling_window_ist"],
+  DISPUTE_FORM: ["call_within_hours", "max_attempts", "reason_codes", "form_fields", "calling_window_ist"],
+  PRE_DUE_REMINDER: ["days_before_due", "min_unpaid_amount_paise", "max_attempts_per_bill", "allow_ptp_capture", "calling_window_ist"],
+  COLLECTIONS_OTS: ["target_buckets", "min_overdue_paise", "ots_eligible_buckets", "ots_min_dpd", "calling_window_ist"],
+};
+let ELIGIBILITY_DEFS = null;
+
+function eligibilityInput(def, value) {
+  const key = `gating_criteria.${def.key}`;
+  const id = `el-${def.key}`;
+  const unit = def.type === "paise" ? "paise" : def.unit || "";
+  if (def.type === "bool") {
+    return `<label class="elig-row" for="${id}"><input type="checkbox" id="${id}" data-rule="${key}" data-kind="optbool" ${value ? "checked" : ""}/>
+      <span>${esc(def.label)}</span></label>`;
+  }
+  if (def.type === "list") {
+    return `<div class="elig-row"><label for="${id}">${esc(def.label)}</label>
+      <input id="${id}" data-rule="${key}" data-kind="optlist" value="${esc((value || []).join(", "))}" placeholder="none" /></div>`;
+  }
+  return `<div class="elig-row"><label for="${id}">${esc(def.label)}</label>
+    <span class="elig-num"><input id="${id}" type="number" min="0" step="1" data-rule="${key}" data-kind="optnum" value="${value ?? ""}" placeholder="off" />
+    <span class="muted">${esc(unit)}</span>${def.type === "paise" && value ? `<span class="muted"> = ${esc(money(value))}</span>` : ""}</span></div>`;
+}
+
+async function eligibilitySection(pol) {
+  const cat = (pol.policy_category || "").toUpperCase();
+  const rules = pol.rules || {};
+  if (!["SERVICE_REQUEST", "CAMPAIGN", "SUPPORT"].includes(cat)) return { html: "", keys: [] };
+  const keys = ["agent_instructions"];
+  let checks = "";
+  if (cat === "SERVICE_REQUEST") {
+    if (!ELIGIBILITY_DEFS) ELIGIBILITY_DEFS = (await api(`${CMS}/eligibility/checks`).catch(() => ({ items: [] }))).items;
+    const g = rules.gating_criteria || {};
+    keys.push("gating_criteria");
+    checks = `<div class="elig-grid">${ELIGIBILITY_DEFS.map((d) => eligibilityInput(d, g[d.key])).join("")}</div>
+      <p class="hint" style="margin:6px 0 0">Leave a number empty to switch that check off. Request and amount caps count over the window you set.</p>`;
+  } else if (cat === "CAMPAIGN") {
+    const trig = CAMPAIGN_TRIGGERS[(rules.campaign_type || "").toUpperCase()] || [];
+    keys.push(...trig);
+    checks = `<div class="form-grid" style="margin:0">${flatRules(Object.fromEntries(trig.filter((k) => k in rules).map((k) => [k, rules[k]]))).map(([k, v]) => ruleInput(k, v)).join("")}</div>`;
+  }
+  const html = `<section class="full elig-section" aria-labelledby="elig-h">
+    <div class="elig-head"><div><h3 id="elig-h">${cat === "CAMPAIGN" ? "Who gets called & agent instructions" : cat === "SUPPORT" ? "Agent instructions" : "Eligibility & agent instructions"}</h3>
+      <p class="hint">${cat === "CAMPAIGN" ? "When the outbound agent calls, and what it is told." : "Every check the request must pass. The agent reads these as instructions the moment this version is active."}</p></div>
+      <span class="badge ${pol.status === "ACTIVE" ? "ok" : "warn"}">${pol.status === "ACTIVE" ? "Live for agents" : "Goes live on approval"}</span></div>
+    <div class="elig-body">
+      <div class="elig-checks">${checks}
+        <div class="field" style="margin-top:12px"><label for="el-instr">Instructions for the agent</label>
+          <textarea id="el-instr" rows="4" data-rule="agent_instructions" data-kind="str" placeholder="Anything the agent must say or do for this request, in plain words">${esc(rules.agent_instructions || "")}</textarea></div>
+      </div>
+      <aside class="elig-preview" aria-live="polite"><div class="elig-agents" id="elig-agents"></div>
+        <pre id="elig-brief" class="elig-brief">Loading…</pre></aside>
+    </div></section>`;
+  return { html, keys };
+}
+
+let briefTimer = null;
+async function refreshAgentBrief(form, pol) {
+  if (!form) return;
+  let rules;
+  try { rules = { ...(pol.rules || {}), ...collectRules(form) }; } catch { return; }
+  const out = await api(`${CMS}/policies/agent-brief/preview`, { method: "POST", body: { policy_category: pol.policy_category, policy_code: pol.policy_code, policy_name: pol.policy_name, rules } }).catch(() => null);
+  const pre = document.getElementById("elig-brief");
+  const ag = document.getElementById("elig-agents");
+  if (!pre || !out) return;
+  pre.textContent = out.text;
+  ag.innerHTML = `<span class="muted" style="font-size:12px">Read by</span> ${(out.agents || []).map((a) => `<span class="chip">${esc(a.name)}</span>`).join(" ") || `<span class="muted">no agent</span>`}`;
+}
+document.addEventListener("input", (e) => {
+  const form = e.target.closest("form[data-form='x-policy-draft']");
+  if (!form || !document.getElementById("elig-brief")) return;
+  const pol = (state.policies || []).find((p) => p.policy_id === form.dataset.policyId);
+  clearTimeout(briefTimer);
+  briefTimer = setTimeout(() => refreshAgentBrief(form, pol), 300);
+});
+
 const _renderPolicies = renderPolicies;
 renderPolicies = async function renderPoliciesWB() {
   await _renderPolicies();
   const body = $("#policies-body");
-  if (!state.selectedPolicyId) {
-    const formCard = body.querySelector("form[data-form='policy-create']")?.closest(".card");
-    if (formCard) {
-      formCard.outerHTML = `<details class="unstop-expand" style="margin-top:16px"><summary>Advanced: attach a policy from raw JSON</summary>
-        <div class="expand-body">${formCard.innerHTML}</div></details>`;
-    }
-    return;
-  }
+  if (!body || state.creatingPolicy || !state.selectedPolicyId) return;
   const pol = (state.policies || []).find((p) => p.policy_id === state.selectedPolicyId);
   if (!pol) return;
   const versions = await api(`${CMS}/programs/${encodeURIComponent(pol.program_id || state.policyProgram)}/policies/${encodeURIComponent(pol.policy_code)}/versions`).catch(() => ({ items: [] }));
@@ -828,14 +1059,19 @@ renderPolicies = async function renderPoliciesWB() {
   const rulesCard = Array.from(body.querySelectorAll(".card")).find((c) => /Policy Parameters/.test(c.querySelector("h2")?.textContent || ""));
   const canDraft = canFeature("policies", "create_policy");
   if (rulesCard) {
+    const elig = await eligibilitySection(pol);
+    const rest = flatRules(pol.rules).filter(([k]) => !elig.keys.some((x) => k === x || k.startsWith(`${x}.`)));
     rulesCard.innerHTML = `<div class="card-head"><div><h2>Rules</h2><p class="hint">${canDraft ? "Edit any value and save as a new draft version. The current version stays untouched until the draft is approved." : "Read only for your role."}</p></div></div>
       <form data-form="x-policy-draft" class="form-grid" data-policy-id="${esc(pol.policy_id)}">
-        ${flatRules(pol.rules).map(([k, v]) => ruleInput(k, v)).join("")}
+        ${elig.html}
+        ${rest.length && elig.html ? `<h3 class="full" style="margin:10px 0 0">Other rules</h3>` : ""}
+        ${rest.map(([k, v]) => ruleInput(k, v)).join("")}
         ${canDraft ? `<div class="field"><label for="pd-eff">Effective from</label><input id="pd-eff" name="effective_from" type="date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
         <div class="field full"><label for="pd-desc">What changed and why</label><input id="pd-desc" name="description" required placeholder="e.g. Raise earn rate for festive season" /></div>
         <div class="full"><button class="btn" type="submit">Save as draft v${(items[0]?.version || pol.version) + 1}</button></div>` : ""}
       </form>`;
     if (!canDraft) rulesCard.querySelectorAll("[data-rule]").forEach((x) => { x.disabled = true; });
+    if (elig.html) refreshAgentBrief(rulesCard.querySelector("form"), pol);
   }
   // versions and diff
   const against = state.policyDiffAgainst && items.some((v) => v.policy_id === state.policyDiffAgainst) ? state.policyDiffAgainst
@@ -876,9 +1112,12 @@ document.addEventListener("click", async (e) => {
 const _renderPrograms = renderPrograms;
 renderPrograms = async function renderProgramsWB() {
   await _renderPrograms();
+  // Keep the Program list screen clean (list only, no metric tiles at the top);
+  // show program metrics only inside a single program's detail view.
+  if (!state.selectedProgramId) return;
   const body = $("#programs-body");
   if (!body) return;
-  const data = await api(state.selectedProgramId ? `${CMS}/programs/${state.selectedProgramId}/metrics` : `${CMS}/program-metrics`).catch(() => null);
+  const data = await api(`${CMS}/programs/${state.selectedProgramId}/metrics`).catch(() => null);
   const items = data?.items || (data ? [data] : []);
   if (!items.length) return;
   const pct = (bp) => `${(bp / 100).toFixed(1)}%`;
@@ -1146,6 +1385,32 @@ window.handleEnhanceForm = async function handleEnhanceForm(kind, data, form) {
       srResultToast(out, "Address updated");
       return done(null);
     }
+    case "x-a360-card-upgrade": {
+      const out = await raiseSR("CARD_UPGRADE", { card_id: data.card_id, target_variant: data.target_variant, reason: "Customer requested upgrade" }, `Upgrade to ${humanize(data.target_variant)}`);
+      srResultToast(out, `Card upgrade to ${humanize(data.target_variant)}`);
+      return done(null);
+    }
+    case "x-a360-usage-switch": {
+      const on = data.enabled === "true";
+      const out = await raiseSR("DOMESTIC_INTL_USAGE", { scope: data.scope, enabled: on, card_id: data.card_id || null, reason: "Requested from Account 360" }, `${humanize(data.scope)} usage ${on ? "on" : "off"}`);
+      srResultToast(out, `${humanize(data.scope)} usage switched ${on ? "on" : "off"}`);
+      return done(null);
+    }
+    case "x-a360-statement-retrigger": {
+      const out = await raiseSR("STATEMENT_RETRIGGER", { bill_id: data.bill_id, reason: "Customer asked for the statement again" }, "Statement re-sent");
+      const r = srResultToast(out, "Statement re-sent");
+      await done(null, false);
+      const p = r?.response_payload; if (p?.delivery_status === "BOUNCED") toast("The e-mail bounced: no address on file.", "error");
+      if (state.accountTab === "bills") renderAccountPanel();
+      return;
+    }
+    case "x-a360-ots": {
+      const os = c360OS();
+      const waiver = rupeesToPaise(data.waiver);
+      const out = await raiseSR("ONE_TIME_SETTLEMENT", { waiver_amount_paise: waiver, settlement_amount_paise: Math.max(100, os - waiver), payment_due_date: data.payment_due_date, reason: data.reason }, data.reason);
+      srResultToast(out, "Settlement raised");
+      return done(null);
+    }
     case "x-a360-card-pin": {
       const out = await raiseSR("CARD_PIN_RESET", { card_id: data.card_id }, "PIN-set link requested");
       const r = srResultToast(out, "PIN-set link sent");
@@ -1166,6 +1431,31 @@ window.handleEnhanceForm = async function handleEnhanceForm(kind, data, form) {
     case "x-a360-rewards-redeem": {
       const out = await api(`${CMS}/accounts/${acc}/rewards/redeem`, { method: "POST", body: { points: Number(data.points) } });
       await done(`${Number(data.points).toLocaleString("en-IN")} points redeemed as ${money(out.cash_value_paise)} statement credit.`);
+      return;
+    }
+    case "x-outbound-call": {
+      const res = await api(`${CMS}/unhold/campaigns/tasks/${form.dataset.task}/call`, { method: "POST", body: { customer_response: data.customer_response } });
+      const turn = res.agent_turn || {};
+      showHtmlModal("Call result", `<div class="transcript">
+          <div class="bubble CUSTOMER">${esc(data.customer_response)}</div>
+          <div class="bubble AGENT">${esc(turn.reply || "")}</div></div>
+        ${(turn.tool_traces || []).length ? `<h3 style="margin:12px 0 6px">What the agent did</h3><div class="timeline">${turn.tool_traces.map((tr) => `<div class="tl-item ${tr.result?.ok === false ? "" : "ok"}"><div class="tl-title mono">${esc(tr.tool)}</div><div class="tl-meta">${esc(tr.result?.message || tr.result?.summary || tr.result?.task_status || tr.result?.status || (tr.result?.ok ? "ok" : ""))}</div></div>`).join("")}</div>` : ""}
+        <p class="hint" style="margin-top:10px">Task status: ${badge(res.task?.status || "—")}</p>`);
+      refreshOutboundViews();
+      return;
+    }
+    case "x-outbound-bank": {
+      const out = await api(`${CMS}/unhold/campaigns/tasks/${form.dataset.task}/beneficiary`, { method: "POST", body: { ...data, ifsc_code: (data.ifsc_code || "").toUpperCase() } });
+      closeModal();
+      toast(`Saved ${out.bank_name} ${out.account_masked}; refund request #${out.request_number} raised for ${money(out.amount_paise)}.`, "ok");
+      refreshOutboundViews();
+      return;
+    }
+    case "x-dispute-form": {
+      const body = { reason_code: data.reason_code, description: data.description, card_in_possession: !!form.querySelector("[name=card_in_possession]").checked, merchant_contacted: !!form.querySelector("[name=merchant_contacted]").checked, merchant_contact_date: data.merchant_contact_date || null };
+      await api(`${CMS}/disputes/${form.dataset.dispute}/form`, { method: "POST", body });
+      closeModal(); toast("Dispute form submitted.", "ok");
+      refreshOutboundViews();
       return;
     }
     case "x-tx-refund": {
@@ -1221,3 +1511,202 @@ boot = async function bootWB() {
 };
 
 boot();
+
+
+/* ---------------- Universal Unstop DLS Dropdown & >5 Type-Ahead Enhancer ---------------- */
+(function initUnstopDlsSelects() {
+  const MAX_SUGGESTED = 5;
+
+  function closeAllDlsSelects(except = null) {
+    document.querySelectorAll(".unstop-select.is-open").forEach((wrap) => {
+      if (wrap === except) return;
+      wrap.classList.remove("is-open");
+      const menu = wrap.querySelector(".unstop-select-menu");
+      if (menu) menu.hidden = true;
+    });
+  }
+
+  function upgradeSelect(sel) {
+    if (!sel || sel.dataset.dlsUpgraded === "1" || sel.multiple || sel.size > 1) return;
+    sel.dataset.dlsUpgraded = "1";
+
+    const isCompact = !!sel.closest(".topbar, .toolbar, .operator");
+    const wrap = document.createElement("div");
+    wrap.className = `unstop-select${isCompact ? " is-compact" : ""}`;
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "unstop-select-trigger";
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.innerHTML = `<span class="unstop-select-label"></span>
+      <svg class="unstop-select-chev" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M5 8l5 5 5-5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>`;
+    wrap.appendChild(trigger);
+
+    const menu = document.createElement("div");
+    menu.className = "unstop-select-menu";
+    menu.hidden = true;
+    wrap.appendChild(menu);
+
+    const labelEl = trigger.querySelector(".unstop-select-label");
+    let activeIdx = -1;
+
+    function syncLabel() {
+      const cur = sel.options[sel.selectedIndex];
+      labelEl.textContent = cur ? cur.textContent.trim() : "Select…";
+    }
+    syncLabel();
+
+    function renderMenu(query = "") {
+      const opts = Array.from(sel.options).map((o, idx) => ({
+        value: o.value,
+        text: o.textContent.trim(),
+        disabled: o.disabled,
+        selected: o.value === sel.value,
+        idx,
+      }));
+      const searchable = opts.length > MAX_SUGGESTED;
+      const q = query.trim().toLowerCase();
+      let filtered = opts;
+      if (q) {
+        const tokens = q.split(/\s+/);
+        filtered = opts.filter((o) => tokens.every((t) => o.text.toLowerCase().includes(t) || o.value.toLowerCase().includes(t)));
+      }
+      const truncated = searchable && !q && filtered.length > MAX_SUGGESTED;
+      const shown = truncated ? filtered.slice(0, MAX_SUGGESTED) : filtered;
+
+      let searchInput = menu.querySelector(".unstop-select-search");
+      if (searchable && !searchInput) {
+        menu.innerHTML = `<div class="unstop-select-search-wrap">
+            <input type="search" class="unstop-select-search" placeholder="Type to search…" autocomplete="off" />
+          </div>
+          <div class="unstop-select-list" role="listbox"></div>
+          <div class="unstop-select-hint" hidden></div>`;
+        searchInput = menu.querySelector(".unstop-select-search");
+        searchInput.addEventListener("input", () => {
+          activeIdx = 0;
+          renderMenu(searchInput.value);
+        });
+        searchInput.addEventListener("keydown", handleKey);
+      } else if (!searchable && !menu.querySelector(".unstop-select-list")) {
+        menu.innerHTML = `<div class="unstop-select-list" role="listbox"></div>`;
+      }
+
+      const listEl = menu.querySelector(".unstop-select-list");
+      listEl.innerHTML = shown.length
+        ? shown.map((o, i) => `
+            <button type="button" class="unstop-select-opt${o.selected ? " is-selected" : ""}${i === activeIdx ? " is-active" : ""}"
+              role="option" data-val="${esc(o.value)}" ${o.disabled ? "disabled" : ""}>
+              <span>${esc(o.text)}</span>
+              ${o.selected ? `<span aria-hidden="true">&#10003;</span>` : ""}
+            </button>`).join("")
+        : `<div class="hint" style="padding:10px;text-align:center">No matching options</div>`;
+
+      const hintEl = menu.querySelector(".unstop-select-hint");
+      if (hintEl) {
+        if (truncated) {
+          hintEl.textContent = `Showing top ${MAX_SUGGESTED} of ${opts.length} — type to search all options`;
+          hintEl.hidden = false;
+        } else if (searchable && q) {
+          hintEl.textContent = `${shown.length} of ${opts.length} matching`;
+          hintEl.hidden = false;
+        } else {
+          hintEl.hidden = true;
+        }
+      }
+
+      listEl.querySelectorAll(".unstop-select-opt").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          selectValue(btn.dataset.val);
+        });
+      });
+    }
+
+    function selectValue(val) {
+      const changed = sel.value !== val;
+      sel.value = val;
+      syncLabel();
+      closeAllDlsSelects();
+      if (changed) {
+        queueMicrotask(() => sel.dispatchEvent(new Event("change", { bubbles: true })));
+      }
+    }
+
+    function handleKey(ev) {
+      const items = Array.from(menu.querySelectorAll(".unstop-select-opt:not([disabled])"));
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeAllDlsSelects();
+        trigger.focus();
+        return;
+      }
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        activeIdx = Math.min(items.length - 1, activeIdx + 1);
+        items.forEach((el, i) => el.classList.toggle("is-active", i === activeIdx));
+        items[activeIdx]?.scrollIntoView({ block: "nearest" });
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        activeIdx = Math.max(0, activeIdx - 1);
+        items.forEach((el, i) => el.classList.toggle("is-active", i === activeIdx));
+        items[activeIdx]?.scrollIntoView({ block: "nearest" });
+      } else if (ev.key === "Enter" && activeIdx >= 0 && items[activeIdx]) {
+        ev.preventDefault();
+        selectValue(items[activeIdx].dataset.val);
+      }
+    }
+
+    trigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const opening = menu.hidden;
+      closeAllDlsSelects(wrap);
+      if (opening) {
+        activeIdx = -1;
+        menu.hidden = false;
+        wrap.classList.add("is-open");
+        renderMenu("");
+        const si = menu.querySelector(".unstop-select-search");
+        if (si) { si.value = ""; setTimeout(() => si.focus(), 10); }
+      } else {
+        menu.hidden = true;
+        wrap.classList.remove("is-open");
+      }
+    });
+    trigger.addEventListener("keydown", handleKey);
+    sel.addEventListener("change", syncLabel);
+  }
+
+  function scan(root = document) {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll("select:not([data-dls-upgraded='1'])").forEach(upgradeSelect);
+  }
+  window.upgradeDlsSelects = scan;
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".unstop-select")) closeAllDlsSelects();
+  });
+
+  let scanQueued = false;
+  const observer = new MutationObserver(() => {
+    if (scanQueued) return;
+    scanQueued = true;
+    requestAnimationFrame(() => {
+      scanQueued = false;
+      scan(document);
+    });
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      scan(document);
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+  } else {
+    scan(document);
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+})();

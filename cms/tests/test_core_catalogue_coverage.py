@@ -113,7 +113,22 @@ def test_stp_requests_limit_card_contact_upi_and_noc(session, account):
     assert r_upi.service_request_status == "RESOLVED"
     assert session.get(UpiHandle, handle.upi_handle_id).handle_status == "SUSPENDED"
 
-    # 6. NOC_CLOSURE_CERTIFICATE: refused while open, issued once closed
+    # 6. BILLING_CYCLE_CHANGE (STP): rejects invalid day, updates open cycle on valid day
+    with pytest.raises(Conflict):
+        sr.create(
+            account_id=acc_id, catalogue_code="BILLING_CYCLE_CHANGE",
+            parameters={"preferred_cycle_day": 31, "reason": "Invalid day"},
+        )
+    r_bc = sr.create(
+        account_id=acc_id, catalogue_code="BILLING_CYCLE_CHANGE",
+        parameters={"preferred_cycle_day": 18, "reason": "Align with salary date"},
+    )
+    assert r_bc.service_request_status == "RESOLVED"
+    assert r_bc.workflow_type == "STP"
+    assert r_bc.response_payload["preferred_cycle_day"] == 18
+    assert r_bc.response_payload["new_period_end"].endswith("-18")
+
+    # 7. NOC_CLOSURE_CERTIFICATE: refused while open, issued once closed
     with pytest.raises(Conflict):
         sr.create(account_id=acc_id, catalogue_code="NOC_CLOSURE_CERTIFICATE")
 

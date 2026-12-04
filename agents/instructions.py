@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import select
 
 from cms.core.db import session_scope
-from cms.models import Account, Customer, OutboundCampaignTask, Program
+from cms.models import Account, Customer, OutboundCampaignTask, Policy, Program
 from cms.services.policy import PolicyEngine
 
 
@@ -33,42 +33,59 @@ def build_program_policy_brief(account_id: str) -> str:
             "ACTIVE PROGRAM PERMISSIBLE SERVICE REQUEST POLICIES:",
         ]
 
+        # Each policy is compiled by the same function the console previews, so what
+        # an operator sees in the policy's eligibility section is what the agent reads.
+        from cms.services.agent_brief import brief_for
+
         sr_policies = engine.with_category(acc.program_id, "SERVICE_REQUEST")
         for p in sr_policies:
-            r = p.rules or {}
-            sr_code = r.get("service_request_code")
-            fee_code = r.get("attached_fee_policy_code")
-            gating = r.get("gating_criteria") or {}
-            header = f"- {p.policy_name} [{sr_code}" + (f" / Fee={fee_code}" if fee_code else "") + "]"
-            lines.append(header)
-            lines.append(
-                f"  Gating: no_delinquency={gating.get('disallow_current_delinquency')}, "
-                f"min_cycle_txns={gating.get('min_cycle_txn_count', 0)}, "
-                f"min_cycle_spend_inr={(gating.get('min_cycle_txn_value_paise') or 0) / 100:.0f}, "
-                f"max_historic_dpd={gating.get('max_historic_dpd')}, "
-                f"no_restrictive_block={gating.get('disallow_restrictive_block_code')}"
-            )
-            if r.get("is_numeric") and r.get("slabs"):
-                slab_parts = []
-                for sl in r["slabs"]:
-                    lo = (sl.get("min_amount_paise") or 0) / 100
-                    hi = f"INR {sl['max_amount_paise'] / 100:,.0f}" if sl.get("max_amount_paise") else "Unbounded"
-                    act = sl.get("action")
-                    team = f" ({sl['approval_team']})" if sl.get("approval_team") else ""
-                    slab_parts.append(f"INR {lo:,.0f}..{hi} -> {act}{team}")
-                lines.append("  Slabs: " + " | ".join(slab_parts))
-            else:
-                lines.append(
-                    f"  Action: {r.get('default_action')} "
-                    + (f"(Team: {r.get('default_approval_team')})" if r.get("default_approval_team") else "(STP)")
-                )
+            lines.append(brief_for(p.policy_category, p.rules or {},
+                                   policy_name=p.policy_name, policy_code=p.policy_code)["text"])
+            lines.append("")
 
         camp_policies = engine.with_category(acc.program_id, "CAMPAIGN")
         if camp_policies:
-            lines.append("")
             lines.append("ACTIVE OUTBOUND CAMPAIGN POLICIES:")
             for cp in camp_policies:
-                lines.append(f"- {cp.policy_code}: {cp.rules}")
+                lines.append(brief_for(cp.policy_category, cp.rules or {},
+                                       policy_name=cp.policy_name,
+                                       policy_code=cp.policy_code)["text"])
+                lines.append("")
+
+        support_policies = engine.with_category(acc.program_id, "SUPPORT")
+        if support_policies:
+            # A Support Policy is accessible to agents ONLY after both the Support Policy
+            # itself AND its tagged Deterministic Policy have been checker-approved (ACTIVE).
+            active_det_codes = {
+                p.policy_code
+                for p in session.scalars(
+                    select(Policy).where(
+                        Policy.program_id == acc.program_id,
+                        Policy.policy_category != "SUPPORT",
+                        Policy.policy_status == "ACTIVE",
+                    )
+                )
+            }
+            eligible_support = []
+            for sp in support_policies:
+                sr = sp.rules or {}
+                det_code = sr.get("tagged_deterministic_policy_code")
+                if det_code and det_code not in active_det_codes:
+                    continue
+                eligible_support.append(sp)
+            if eligible_support:
+                lines.append("")
+                lines.append("ACTIVE SUPPORT POLICIES (AGENT INSTRUCTIONS):")
+                for sp in eligible_support:
+                    sr = sp.rules or {}
+                    cat_scope = sr.get("applies_to_category", "REQUEST")
+                    code_scope = sr.get("catalogue_code", "*")
+                    det_code = sr.get("tagged_deterministic_policy_code", "—")
+                    instr = sr.get("agent_instructions", "")
+                    lines.append(
+                        f"- [{cat_scope} / {code_scope} | Deterministic: {det_code}] "
+                        f"{sp.policy_name}: {instr}"
+                    )
 
         return "\n".join(lines)
 
@@ -78,13 +95,25 @@ def build_outbound_task_brief(task_id: str) -> str:
         t = session.get(OutboundCampaignTask, task_id)
         if not t:
             return ""
-        return (
-            f"OUTBOUND TASK: {t.task_id}\n"
-            f"Campaign Type: {t.campaign_type} (Policy: {t.policy_code})\n"
-            f"Trigger: {t.trigger_reason}\n"
+        head = (f"OUTBOUND TASK: {t.task_id}\n"
+                f"Campaign Type: {t.campaign_type} (Policy: {t.policy_code})\n"
+                f"Trigger: {t.trigger_reason}\n")
+        if t.campaign_type == "SURPLUS_REFUND":
+            return head + f"Surplus to refund: INR {t.amount_due_paise / 100:,.2f}"
+        if t.campaign_type == "DISPUTE_FORM":
+            from cms.models import Dispute, LedgerEntry
+
+            d = session.get(Dispute, t.reference_id) if t.reference_id else None
+            e = session.get(LedgerEntry, d.entry_id) if d and d.entry_id else None
+            return head + (
+                f"Dispute: {d.dispute_number if d else t.reference_id} | Amount: INR "
+                f"{t.amount_due_paise / 100:,.2f}\n"
+                + (f"Transaction: {e.merchant_name} on {e.value_date.isoformat()} for INR "
+                   f"{e.transaction_amount_paise / 100:,.2f}\n" if e else "")
+                + (f"Reason given when raised: {d.reason}" if d and d.reason else ""))
+        return head + (
             f"Bucket: {t.delinquency_bucket} | DPD: {t.dpd} | Amount Due: INR {t.amount_due_paise / 100:,.2f}\n"
-            f"OTS Eligible: {t.ots_eligible}"
-        )
+            f"OTS Eligible: {t.ots_eligible}")
 
 
 def make_dynamic_instruction(role_header: str):

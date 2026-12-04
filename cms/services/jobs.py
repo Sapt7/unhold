@@ -220,6 +220,7 @@ class JobService:
             catalog.DPD_BUCKET: self._update_buckets,
             catalog.LPC_ACCRUAL: self._accrue_late_payment,
             catalog.LPC_LIQUIDATION: self._liquidate_late_payment,
+            catalog.SURPLUS_SCAN: self._scan_surplus_refunds,
         }
         for entry in self.schedule(run.day_type):
             if entry["phase"] != phase:
@@ -285,6 +286,15 @@ class JobService:
         return {"business_date": as_of.isoformat(), "accounts": len(self._accounts()),
                 "snapshots_created": created, "expired_authorisations": expired_auths,
                 "posted_emi_installments": posted_emis}
+
+    def _scan_surplus_refunds(self, as_of: date) -> dict:
+        from cms.services.campaigns import CampaignService
+
+        tasks = CampaignService(self.session).run_surplus_refund_campaign(
+            as_of=as_of, account_ids=getattr(self, "_scoped_account_ids", None))
+        return {"business_date": as_of.isoformat(), "calls_queued": len(tasks),
+                "surplus_paise": sum(t.amount_due_paise for t in tasks),
+                "accounts": [t.account_id for t in tasks]}
 
     def _accrue_finance_charge(self, as_of: date) -> dict:
         from cms.services.blockcodes import BlockCodeService

@@ -53,7 +53,8 @@ def program(p: Program) -> dict[str, Any]:
             "program_name": p.program_name, "currency": p.currency,
             "interest_free_days": p.interest_free_days,
             "grace_days": p.grace_days, "default_bill_type": p.default_bill_type,
-            "gst_bp": p.gst_bp, "status": p.status}
+            "gst_bp": p.gst_bp, "status": p.status,
+            "created_by": p.created_by, "approved_by": p.approved_by}
 
 
 def policy(p: Policy) -> dict[str, Any]:
@@ -146,9 +147,19 @@ def card(c: Card) -> dict[str, Any]:
             "expiry": _dt(c.card_expiry_date),
             "customer_name": c.card_customer_name,
             "activated_at": _dt(c.card_activation_date), "upi_enabled": c.upi_enabled,
+            "variant": c.card_variant,
+            "replaced_card_id": c.replaced_card_id,
             "controls": {"domestic_atm": c.domestic_atm, "domestic_pos": c.domestic_pos,
                          "domestic_ecom": c.domestic_ecom,
-                         "international_ecom": c.international_ecom}}
+                         "domestic_contactless": c.domestic_contactless,
+                         "international_atm": c.international_atm,
+                         "international_pos": c.international_pos,
+                         "international_ecom": c.international_ecom,
+                         "international_contactless": c.international_contactless},
+            "domestic_enabled": any((c.domestic_atm, c.domestic_pos, c.domestic_ecom,
+                                     c.domestic_contactless)),
+            "international_enabled": any((c.international_atm, c.international_pos,
+                                          c.international_ecom, c.international_contactless))}
 
 
 def authorisation(a: Authorisation) -> dict[str, Any]:

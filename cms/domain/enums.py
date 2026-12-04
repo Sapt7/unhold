@@ -508,6 +508,7 @@ class PolicyCategory(StrEnum):
     LIMIT = "LIMIT"
     SERVICE_REQUEST = "SERVICE_REQUEST"  # per-SR & per-fee permissible gating + numeric approval slabs
     CAMPAIGN = "CAMPAIGN"                # outbound pre-due reminder & delinquency/OTS campaign rules
+    SUPPORT = "SUPPORT"                  # plain-English agent instructions for requests, complaints, and query overrides
     REWARDS = "REWARDS"                  # optional: points earn rate and redemption value
 
 

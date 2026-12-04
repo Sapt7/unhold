@@ -36,6 +36,7 @@ def test_schedule_matches_the_specification(session):
         (2, "FINANCIAL_CHARGE_ACCRUAL", "EOD"),
         (3, "DPD_COUNTER_UPDATE", "SOD"),
         (4, "DPD_BUCKET_BALANCE_UPDATE", "SOD"),
+        (5, "SURPLUS_REFUND_SCAN", "SOD"),
     ]
     assert codes("BILLING_CYCLE_END") == [
         (1, "EOD_SNAPSHOT_BALANCES", "EOD"),
@@ -44,6 +45,7 @@ def test_schedule_matches_the_specification(session):
         (4, "BILL_GENERATION", "EOD"),
         (5, "DPD_COUNTER_UPDATE", "SOD"),
         (6, "DPD_BUCKET_BALANCE_UPDATE", "SOD"),
+        (7, "SURPLUS_REFUND_SCAN", "SOD"),
     ]
     assert codes("PAYMENT_DUE_DATE") == [
         (1, "EOD_SNAPSHOT_BALANCES", "EOD"),
@@ -51,6 +53,7 @@ def test_schedule_matches_the_specification(session):
         (3, "DPD_COUNTER_UPDATE", "SOD"),
         (4, "DPD_BUCKET_BALANCE_UPDATE", "SOD"),
         (5, "LATE_PAYMENT_CHARGE_ACCRUAL", "SOD"),
+        (6, "SURPLUS_REFUND_SCAN", "SOD"),
     ]
     assert codes("REAL_DUE_DATE") == [
         (1, "EOD_SNAPSHOT_BALANCES", "EOD"),
@@ -58,6 +61,7 @@ def test_schedule_matches_the_specification(session):
         (3, "DPD_COUNTER_UPDATE", "SOD"),
         (4, "DPD_BUCKET_BALANCE_UPDATE", "SOD"),
         (5, "LATE_PAYMENT_CHARGE_LIQUIDATION", "SOD"),
+        (6, "SURPLUS_REFUND_SCAN", "SOD"),
     ]
 
 
@@ -100,7 +104,8 @@ def test_sod_runs_against_the_next_day(account, session):
     runs = JobService(session).runs(run.day_run_id)
     sod = [r for r in runs if r.job_phase == "SOD"]
     assert [r.job_code for r in sod] == ["DPD_COUNTER_UPDATE",
-                                         "DPD_BUCKET_BALANCE_UPDATE"]
+                                         "DPD_BUCKET_BALANCE_UPDATE",
+                                         "SURPLUS_REFUND_SCAN"]
     assert sod[0].result["as_of"] == (day + timedelta(days=1)).isoformat()
 
 

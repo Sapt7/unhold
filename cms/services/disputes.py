@@ -142,7 +142,60 @@ class DisputeService:
             self.limits.raise_dispute(account_id, paid, paid=True,
                                       dispute_id=dispute.dispute_id)
         self.session.flush()
+        # The program's dispute-form campaign calls the customer to complete the form.
+        from cms.services.campaigns import CampaignService
+        CampaignService(self.session).queue_dispute_form(dispute)
         return dispute
+
+    def submit_form(self, dispute_id: str, *, reason_code: str, description: str,
+                    submitted_by: str, card_in_possession: bool | None = None,
+                    merchant_contacted: bool | None = None,
+                    merchant_contact_date=None, expected_amount_paise: int | None = None,
+                    submitted_via: str = "CRM", voice_session_id: str | None = None,
+                    task_id: str | None = None):
+        from cms.models import DisputeForm, OutboundCampaignTask
+        from cms.services.policy import PolicyEngine
+
+        dispute = self.get(dispute_id)
+        if dispute.dispute_status != "OPEN":
+            raise Conflict("the dispute is already resolved", code="DISPUTE_ALREADY_RESOLVED")
+        account = self.session.get(Account, dispute.account_id)
+        pol = PolicyEngine(self.session).optional(account.program_id, "CAMPAIGN_DISPUTE_FORM",
+                                                  category="CAMPAIGN")
+        allowed = [str(c).upper() for c in ((pol.rules or {}).get("reason_codes") or [])] if pol else []
+        code = str(reason_code or "").upper()
+        if allowed and code not in allowed:
+            raise Conflict("unknown dispute reason", code="BAD_DISPUTE_REASON",
+                           details={"reason_code": code, "allowed": allowed})
+        if not (description or "").strip():
+            raise Conflict("a description is required", code="DESCRIPTION_REQUIRED")
+        if expected_amount_paise is not None and not (0 < int(expected_amount_paise) <= dispute.amount_paise):
+            raise Conflict("the disputed amount must be within the dispute",
+                           code="INVALID_AMOUNT",
+                           details={"dispute_amount_paise": dispute.amount_paise})
+        if self.session.scalar(select(DisputeForm).where(DisputeForm.dispute_id == dispute_id)):
+            raise Conflict("a form has already been submitted for this dispute",
+                           code="FORM_ALREADY_SUBMITTED")
+        form = DisputeForm(
+            dispute_form_id=new("dispute_form"), dispute_id=dispute_id,
+            account_id=dispute.account_id, reason_code=code,
+            description=description.strip()[:1000],
+            card_in_possession=card_in_possession, merchant_contacted=merchant_contacted,
+            merchant_contact_date=merchant_contact_date,
+            expected_amount_paise=int(expected_amount_paise) if expected_amount_paise else None,
+            submitted_via=submitted_via, submitted_by=submitted_by,
+            voice_session_id=voice_session_id, task_id=task_id)
+        self.session.add(form)
+        for task in self.session.scalars(select(OutboundCampaignTask).where(
+                OutboundCampaignTask.reference_type == "DISPUTE",
+                OutboundCampaignTask.reference_id == dispute_id,
+                OutboundCampaignTask.status.in_(["QUEUED", "IN_PROGRESS", "NO_ANSWER"]))):
+            task.status = "FORM_SUBMITTED"
+            task.outcome_summary = f"Dispute form submitted ({code}) via {submitted_via}"
+            if voice_session_id:
+                task.voice_session_id = voice_session_id
+        self.session.flush()
+        return form
 
     def _paid_portion(self, amount: int, entry: LedgerEntry | None) -> int:
         """Pro-rata by how much of the bill containing the transaction was paid."""

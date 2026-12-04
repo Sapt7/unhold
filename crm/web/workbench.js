@@ -142,7 +142,12 @@ function renderCrumbs() {
   if (!host) return;
   const { group, label } = viewMeta(state.view);
   const parts = [];
-  if (group) parts.push(`<span>${esc(group)}</span>`);
+  if (state.prevView && state.prevView !== state.view) {
+    const prevMeta = viewMeta(state.prevView);
+    parts.push(`<a href="#/${esc(state.prevView)}" data-crumb-prev="${esc(state.prevView)}" title="Back to ${esc(prevMeta.label)}">&#8592; ${esc(prevMeta.label)}</a>`);
+  } else if (group) {
+    parts.push(`<a href="#/home" data-crumb-prev="home">${esc(group)}</a>`);
+  }
   let tail = "";
   if (state.view === "support" && state.context) {
     tail = `${state.context.customer?.full_name || ""} · #${state.context.account?.number ?? ""}`;
@@ -150,6 +155,24 @@ function renderCrumbs() {
     tail = `${state.colDetail.customer?.name || ""} · #${state.colDetail.account?.number ?? ""}`;
   } else if (state.view === "disputes" && state.disputeId && state.disputeDetail) {
     tail = `Dispute #${state.disputeDetail.dispute?.dispute_number || ""}`;
+  } else if (state.view === "programs" && state.creatingProgram) {
+    tail = "New Program";
+  } else if (state.view === "programs" && state.selectedProgramId) {
+    const pr = (state.programs || []).find((p) => p.program_id === state.selectedProgramId);
+    tail = pr ? pr.program_name : "Program Detail";
+  } else if (state.view === "policies" && state.creatingPolicy) {
+    tail = "New Policy";
+  } else if (state.view === "policies" && state.selectedPolicyId) {
+    const po = (state.policies || []).find((p) => p.policy_id === state.selectedPolicyId);
+    tail = po ? (po.policy_name || humanize(po.policy_code)) : "Policy Detail";
+  } else if (state.view === "requests" && state.selectedSrId) {
+    tail = "Service Request Detail";
+  } else if (state.view === "operations" && state.selectedOpsSrId) {
+    tail = "Approval Detail";
+  } else if (state.view === "blocks" && state.selectedBlockAccountId) {
+    tail = "Account Blocks Detail";
+  } else if (state.view === "batch" && state.selectedDayType) {
+    tail = humanize(state.selectedDayType);
   }
   parts.push(tail ? `<a href="#/${esc(state.view)}" data-crumb-root="1">${esc(label)}</a>` : `<span class="here">${esc(label)}</span>`);
   if (tail) parts.push(`<span class="here">${esc(tail)}</span>`);
@@ -176,6 +199,7 @@ function showDenied(view) {
 
 setView = function setViewWB(view, opts = {}) {
   if (!document.getElementById(`view-${view}`)) view = "home";
+  if (state.view && state.view !== view) state.prevView = state.view;
   state.view = view;
   document.querySelectorAll(".nav-item").forEach((b) => {
     const on = b.dataset.view === view;
@@ -272,12 +296,45 @@ document.addEventListener("click", (e) => {
     selectAccount(openAcct.dataset.openAcct);
     return;
   }
+  const prevCrumb = e.target.closest("[data-crumb-prev]");
+  if (prevCrumb) {
+    e.preventDefault();
+    const target = prevCrumb.dataset.crumbPrev || "home";
+    state.creatingProgram = false;
+    state.creatingPolicy = false;
+    state.selectedProgramId = null;
+    state.selectedPolicyId = null;
+    state.selectedSrId = null;
+    state.selectedOpsSrId = null;
+    state.selectedBlockAccountId = null;
+    state.selectedDayType = null;
+    state.colAccount = null;
+    state.colDetail = null;
+    state.disputeId = null;
+    state.disputeDetail = null;
+    setView(target);
+    return;
+  }
   const crumbRoot = e.target.closest("[data-crumb-root]");
   if (crumbRoot) {
     e.preventDefault();
-    if (state.view === "collections") { state.colAccount = null; renderCollections(); syncRoute(); }
-    else if (state.view === "disputes") { state.disputeId = null; renderDisputes(); syncRoute(); }
-    else if (state.view === "support") { location.hash = "#/support"; }
+    state.creatingProgram = false;
+    state.creatingPolicy = false;
+    state.selectedProgramId = null;
+    state.selectedPolicyId = null;
+    state.selectedSrId = null;
+    state.selectedOpsSrId = null;
+    state.selectedBlockAccountId = null;
+    state.selectedDayType = null;
+    if (state.view === "collections") { state.colAccount = null; state.colDetail = null; renderCollections(); syncRoute(); }
+    else if (state.view === "disputes") { state.disputeId = null; state.disputeDetail = null; renderDisputes(); syncRoute(); }
+    else if (state.view === "programs") { renderPrograms(); syncRoute(); }
+    else if (state.view === "policies") { renderPolicies(); syncRoute(); }
+    else if (state.view === "requests") { renderRequests(); syncRoute(); }
+    else if (state.view === "operations") { renderOperations(); syncRoute(); }
+    else if (state.view === "blocks") { renderBlocks(); syncRoute(); }
+    else if (state.view === "batch") { renderBatch(); syncRoute(); }
+    else if (state.view === "support") { state.accountId = null; state.context = null; location.hash = "#/support"; setView("support"); }
   }
 });
 
@@ -1008,6 +1065,26 @@ async function renderDisputes() {
   } catch (e) { body.innerHTML = errorCard(e, "disputes"); }
 }
 
+function disputeFormCard(data, open) {
+  const f = data.form;
+  const task = (data.outbound_tasks || [])[0];
+  if (f) {
+    return `<div class="card" style="margin-bottom:16px"><div class="card-head"><div><h2>Dispute form</h2>
+      <p class="hint">Submitted ${shortDateTime(f.submitted_at)} by ${esc(f.submitted_by)} via ${esc(humanize(f.submitted_via))}${f.voice_session_id ? ` · <button class="btn btn-quiet btn-sm" data-call-session="${esc(f.voice_session_id)}">Call transcript</button>` : ""}</p></div>${badge("SUBMITTED", "ok")}</div>
+      <div class="grid grid-3" style="gap:0 16px">
+        <div class="list-row"><span class="k">Reason</span><span class="v strong">${esc(humanize(f.reason_code))}</span></div>
+        <div class="list-row"><span class="k">Card with customer</span><span class="v">${f.card_in_possession == null ? "—" : f.card_in_possession ? "Yes" : "No"}</span></div>
+        <div class="list-row"><span class="k">Merchant contacted</span><span class="v">${f.merchant_contacted == null ? "—" : f.merchant_contacted ? `Yes${f.merchant_contact_date ? `, ${shortDate(f.merchant_contact_date)}` : ""}` : "No"}</span></div>
+      </div>
+      <p style="margin:10px 0 0">${esc(f.description)}</p></div>`;
+  }
+  if (!open) return "";
+  return `<div class="card" style="margin-bottom:16px"><div class="card-head"><div><h2>Dispute form</h2>
+    <p class="hint">${task ? `Outbound call ${esc(humanize(task.status).toLowerCase())}${task.attempts ? ` · ${task.attempts} attempt(s)` : ""}. The dispute agent collects the form on the call.` : "No form call queued for this program."}</p></div>${badge("PENDING", "warn")}</div>
+    <div class="btn-row">${task && ["QUEUED", "IN_PROGRESS", "NO_ANSWER"].includes(task.status) ? `<button class="btn btn-sm" data-call-outbound-task="${esc(task.task_id)}">Call customer now</button>` : ""}
+      <button class="btn btn-secondary btn-sm" data-outbound-form="${esc(data.dispute.dispute_id)}">Fill form manually</button></div></div>`;
+}
+
 async function renderDisputeDetail(id) {
   const body = $("#disputes-body");
   body.innerHTML = skeleton("table", 8);
@@ -1042,6 +1119,7 @@ async function renderDisputeDetail(id) {
           <div class="kpi"><span class="l">Outcome</span><span class="v" style="font-size:18px">${esc(humanize(open ? "Pending" : (d.resolution_reason ? "Resolved" : d.status)))}</span><span class="n">${esc(d.reason || "")}</span></div>
         </div>
       </div>
+      ${disputeFormCard(data, open)}
       <div class="two-col">
         <div class="card"><div class="card-head"><h2>Timeline</h2></div>
           ${(data.timeline || []).length ? `<div class="timeline">${data.timeline.map((t) => `

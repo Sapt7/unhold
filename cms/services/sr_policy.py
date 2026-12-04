@@ -40,6 +40,61 @@ def _inr(paise: int, currency: str | None = None) -> str:
     return f"{ccy} {paise / 100:,.2f}"
 
 
+#: Every eligibility check a SERVICE_REQUEST policy can carry. The console renders
+#: one section from this list and the agent brief describes each one in words, so
+#: a new check is added here once.
+ELIGIBILITY_CHECKS: list[dict[str, Any]] = [
+    {"key": "disallow_current_delinquency", "type": "bool",
+     "label": "Not currently overdue",
+     "agent": "the account is not overdue today (0 days past due)"},
+    {"key": "max_historic_dpd", "type": "int", "unit": "days",
+     "label": "Worst days past due ever, at most",
+     "agent": "the account has never been more than {v} days past due"},
+    {"key": "min_cycle_txn_count", "type": "int", "unit": "transactions",
+     "label": "Transactions this billing cycle, at least",
+     "agent": "the customer has made at least {v} purchases this billing cycle"},
+    {"key": "min_cycle_txn_value_paise", "type": "paise",
+     "label": "Spend this billing cycle, at least",
+     "agent": "the customer has spent at least {inr} this billing cycle"},
+    {"key": "min_account_age_days", "type": "int", "unit": "days",
+     "label": "Account age, at least",
+     "agent": "the account has been open for at least {v} days"},
+    {"key": "max_utilisation_pct", "type": "int", "unit": "%",
+     "label": "Limit utilisation, at most",
+     "agent": "no more than {v}% of the credit limit is in use"},
+    {"key": "disallow_restrictive_block_code", "type": "bool",
+     "label": "No restrictive block code",
+     "agent": "no block code restricting the account is active{allowed}"},
+    {"key": "allowed_block_codes", "type": "list",
+     "label": "Block codes that do not count as restrictive", "hidden_in_brief": True},
+    {"key": "disallow_open_duplicate", "type": "bool",
+     "label": "No open request of the same type",
+     "agent": "there is no open request of this type already"},
+    {"key": "cooldown_days", "type": "int", "unit": "days",
+     "label": "Days since the last completed request of this type, at least",
+     "agent": "at least {v} days have passed since the last completed request of this type"},
+    {"key": "max_requests_count", "type": "int", "unit": "requests",
+     "label": "Requests of this type in the window, at most",
+     "agent": "the customer has raised fewer than {v} requests of this type in the last {window} days"},
+    {"key": "max_amount_in_window_paise", "type": "paise",
+     "label": "Total amount requested in the window, at most",
+     "agent": "the total amount requested in the last {window} days stays within {inr}"},
+    {"key": "request_window_days", "type": "int", "unit": "days",
+     "label": "Window for request and amount caps", "hidden_in_brief": True},
+]
+_CHECK_KEYS = {c["key"] for c in ELIGIBILITY_CHECKS}
+
+_AMOUNT_PARAM_KEYS = ("amount_paise", "requested_paise", "waiver_amount_paise",
+                      "requested_limit_paise", "settlement_amount_paise")
+
+
+def upgrade_path(session: Session, program_id: str) -> list[dict]:
+    """The program's card variant ladder, read from its CARD_UPGRADE policy."""
+    policy = PolicyEngine(session).service_request_policy(program_id, "CARD_UPGRADE")
+    path = ((policy.rules or {}).get("upgrade_path") if policy else None) or []
+    return [v for v in path if isinstance(v, dict) and v.get("variant")]
+
+
 class ServiceRequestPolicyService:
     def __init__(self, session: Session):
         self.session = session
@@ -134,7 +189,18 @@ class ServiceRequestPolicyService:
                 if any(not bool(v) for v in matrix.values()):
                     restrictive_aliases.append(alias)
 
+        from cms.models import AccountLimits
+
+        limits = self.session.scalar(
+            select(AccountLimits).where(AccountLimits.account_id == account.account_id))
+        allocated = int(limits.account_allocated_limit or 0) if limits else 0
+        used = int(limits.account_used_limit or 0) if limits else 0
+        utilisation_pct = round(used * 100 / allocated, 1) if allocated else 0.0
+        age_days = (today - account.account_open_date).days if account.account_open_date else 0
+
         return {
+            "account_age_days": age_days,
+            "utilisation_pct": utilisation_pct,
             "account_id": account.account_id,
             "program_id": account.program_id,
             "account_status": account.account_status,
@@ -151,6 +217,89 @@ class ServiceRequestPolicyService:
             "has_restrictive_block_code": len(restrictive_aliases) > 0,
             "restricted_actions": eff.get("restricted_actions") or [],
         }
+
+    def _history_checks(self, account: Account, sr_code: str, gating: dict,
+                        facts: dict, requested_amount_paise: int | None
+                        ) -> tuple[list[dict], list[str]]:
+        """Account age, utilisation and the customer's own request history."""
+        from cms.models import ServiceRequest
+
+        checks: list[dict] = []
+        failures: list[str] = []
+
+        def add(key: str, label: str, required: str, actual: str, passed: bool, reason: str):
+            checks.append({"criterion": key, "label": label, "required": required,
+                           "actual": actual, "passed": passed, "reason": reason})
+            if not passed:
+                failures.append(reason)
+
+        if gating.get("min_account_age_days"):
+            need = int(gating["min_account_age_days"])
+            have = int(facts["account_age_days"])
+            add("min_account_age_days", "Account age", f">= {need} days", f"{have} days",
+                have >= need,
+                f"Account is {have} days old" + ("" if have >= need else f"; needs {need}"))
+        if gating.get("max_utilisation_pct") is not None and gating.get("max_utilisation_pct") != "":
+            cap = float(gating["max_utilisation_pct"])
+            have = float(facts["utilisation_pct"])
+            add("max_utilisation_pct", "Limit utilisation", f"<= {cap:g}%", f"{have:g}%",
+                have <= cap,
+                f"Utilisation {have:g}%" + ("" if have <= cap else f" is above {cap:g}%"))
+
+        wants_history = any(gating.get(k) for k in (
+            "disallow_open_duplicate", "cooldown_days", "max_requests_count",
+            "max_amount_in_window_paise"))
+        if not wants_history:
+            return checks, failures
+        rows = list(self.session.scalars(select(ServiceRequest).where(
+            ServiceRequest.account_id == account.account_id,
+            ServiceRequest.catalogue_code == sr_code)))
+        now = clock.today()
+
+        def created(r):
+            return r.created_at.date() if r.created_at else now
+
+        if gating.get("disallow_open_duplicate"):
+            open_rows = [r for r in rows if r.service_request_status in
+                         ("OPEN", "PENDING_APPROVAL", "IN_PROGRESS", "PENDING_CUSTOMER")]
+            add("disallow_open_duplicate", "No open request of this type", "none open",
+                f"{len(open_rows)} open", not open_rows,
+                "No open request of this type" if not open_rows else
+                f"Request {open_rows[0].request_number or open_rows[0].service_request_id} "
+                "of this type is still open")
+        if gating.get("cooldown_days"):
+            days = int(gating["cooldown_days"])
+            done = sorted((r.resolved_at.date() for r in rows
+                           if r.service_request_status == "RESOLVED" and r.resolved_at),
+                          reverse=True)
+            since = (now - done[0]).days if done else None
+            ok = since is None or since >= days
+            add("cooldown_days", "Cooling-off period", f">= {days} days since last",
+                "never" if since is None else f"{since} days ago", ok,
+                "No earlier completed request" if since is None else
+                (f"Last completed {since} days ago" + ("" if ok else f"; wait {days - since} more days")))
+        window = int(gating.get("request_window_days") or 30)
+        recent = [r for r in rows if (now - created(r)).days < window
+                  and r.service_request_status not in ("REJECTED", "CANCELLED")]
+        if gating.get("max_requests_count"):
+            cap = int(gating["max_requests_count"])
+            add("max_requests_count", "Request frequency", f"< {cap} in {window} days",
+                f"{len(recent)} in {window} days", len(recent) < cap,
+                f"{len(recent)} requests of this type in the last {window} days"
+                + ("" if len(recent) < cap else f"; the limit is {cap}"))
+        if gating.get("max_amount_in_window_paise"):
+            cap = int(gating["max_amount_in_window_paise"])
+            used = 0
+            for r in recent:
+                p = r.parameters or {}
+                used += next((int(p[k]) for k in _AMOUNT_PARAM_KEYS if p.get(k)), 0)
+            total = used + int(requested_amount_paise or 0)
+            add("max_amount_in_window_paise", "Amount cap in window",
+                f"<= {_inr(cap)} in {window} days", f"{_inr(total)} incl. this request",
+                total <= cap,
+                f"{_inr(total)} requested in {window} days"
+                + ("" if total <= cap else f" exceeds {_inr(cap)}"))
+        return checks, failures
 
     # -- policy resolution & evaluation ------------------------------------
     def list_for_program(self, program_id: str) -> list[Policy]:
@@ -332,6 +481,11 @@ class ServiceRequestPolicyService:
             })
             if not passed:
                 failures.append(reason)
+
+        checks_extra, failures_extra = self._history_checks(account, sr_code, gating, facts,
+                                                            requested_amount_paise)
+        checks.extend(checks_extra)
+        failures.extend(failures_extra)
 
         policy_meta = {
             "policy_id": policy.policy_id,

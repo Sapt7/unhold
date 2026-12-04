@@ -20,7 +20,8 @@ class CatalogService:
                        program_name: str,
                        interest_free_days: int = 20, grace_days: int = 3,
                        default_bill_type: str = "STANDARD_MAD_TAD",
-                       gst_bp: int = 1800) -> Program:
+                       gst_bp: int = 1800, status: str = "DRAFT",
+                       created_by: str = "system") -> Program:
         existing = self.session.query(Program).filter(
             Program.client_id == client_id,
             Program.programme_code == programme_code).first()
@@ -32,7 +33,9 @@ class CatalogService:
             program_id=new("program"), client_id=client_id, product_id=product_id,
             programme_code=programme_code, program_name=program_name,
             interest_free_days=interest_free_days, grace_days=grace_days,
-            default_bill_type=default_bill_type, gst_bp=gst_bp, status="ACTIVE")
+            default_bill_type=default_bill_type, gst_bp=gst_bp, status=status,
+            created_by=created_by,
+            approved_by=created_by if status == "ACTIVE" else None)
         self.session.add(program)
         self.session.flush()
         return program

@@ -134,6 +134,8 @@ class Program(Base, TimestampMixin):
     default_bill_type: Mapped[str] = mapped_column(String(32), nullable=False)
     gst_bp: Mapped[int] = mapped_column(Integer, default=1800, nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(80), default="seed")
+    approved_by: Mapped[str | None] = mapped_column(String(80))
 
 
 class Customer(Base, TimestampMixin):
@@ -419,6 +421,8 @@ class Card(Base, TimestampMixin):
     replaced_card_id: Mapped[str | None] = mapped_column(String(40))
     replacement_reason: Mapped[str | None] = mapped_column(String(120))
     upi_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: Position on the program's CARD_UPGRADE path (e.g. CLASSIC -> GOLD -> PLATINUM).
+    card_variant: Mapped[str] = mapped_column(String(24), default="CLASSIC")
 
     domestic_atm: Mapped[bool] = mapped_column(Boolean, default=True)
     domestic_pos: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -868,6 +872,28 @@ class Dispute(Base, TimestampMixin):
     resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class DisputeForm(Base, TimestampMixin):
+    """The customer's dispute declaration, collected on an outbound call or by staff."""
+
+    __tablename__ = "dispute_form"
+
+    dispute_form_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    dispute_id: Mapped[str] = mapped_column(ForeignKey("dispute.dispute_id"),
+                                            nullable=False, index=True)
+    account_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    reason_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False)
+    card_in_possession: Mapped[bool | None] = mapped_column(Boolean)
+    merchant_contacted: Mapped[bool | None] = mapped_column(Boolean)
+    merchant_contact_date: Mapped[date | None] = mapped_column(Date)
+    expected_amount_paise: Mapped[int | None] = mapped_column(BigPaise)
+    submitted_via: Mapped[str] = mapped_column(String(16), default="VOICE")
+    submitted_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    voice_session_id: Mapped[str | None] = mapped_column(String(40))
+    task_id: Mapped[str | None] = mapped_column(String(40))
+    submitted_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
 # ---------------------------------------------------------------------------
 # Delinquency
 # ---------------------------------------------------------------------------
@@ -1208,6 +1234,11 @@ class OutboundCampaignTask(Base, TimestampMixin):
     service_request_id: Mapped[str | None] = mapped_column(String(40))
     outcome_summary: Mapped[str | None] = mapped_column(String(400))
     scheduled_for: Mapped[date] = mapped_column(Date, default=date.today)
+    #: What the call is about when it is not an account-level campaign:
+    #: DISPUTE (dispute form) or SURPLUS (beneficiary capture).
+    reference_type: Mapped[str | None] = mapped_column(String(24))
+    reference_id: Mapped[str | None] = mapped_column(String(40), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class VoiceAction(Base, TimestampMixin):

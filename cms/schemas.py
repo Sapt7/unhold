@@ -68,7 +68,7 @@ class PolicyCreate(Strict):
     policy_code: str
     policy_name: str
     rules: dict[str, Any]
-    effective_from: date
+    effective_from: date = Field(default_factory=date.today)
     effective_to: date | None = None
     description: str | None = None
     created_by: str = "ops.admin"
@@ -78,7 +78,7 @@ class PolicyCreate(Strict):
     def known_category(cls, value: str) -> str:
         allowed = {"FEE", "WAIVER", "LOAN", "FORECLOSURE", "CANCELLATION",
                    "BILL", "BILLING_CYCLE", "REPAYMENT", "DELINQUENCY", "LIMIT",
-                   "REWARDS", "CAMPAIGN", "SERVICE_REQUEST"}
+                   "REWARDS", "CAMPAIGN", "SERVICE_REQUEST", "SUPPORT"}
         if value not in allowed:
             raise ValueError(f"unknown policy category {value!r}")
         return value

@@ -84,7 +84,7 @@ is recorded against the bill, cycle, component and receivable ledger.
 **Delinquency** — DPD per bill, with bucket balances split into principal, EMI
 principal, EMI interest, fees, charges and GST; payments appropriated tax first.
 
-**Batch** — end-of-day and start-of-day jobs with per-day-type sequences
+**Batch** — nine end-of-day and start-of-day jobs with per-day-type sequences
 (normal, billing cycle end, payment due date, real due date). End of day runs at
 23:59:59; start of day is refused until it completes.
 
@@ -131,6 +131,29 @@ the drafter activates it or rejects it, and versions can be diffed.
 **Audit** — every mutation is an Operation row (actor, payload, result), browsed
 in the Audit trail and the activity drawer and exportable as CSV.
 
+**Request eligibility drives the agents** — every SERVICE_REQUEST policy carries
+one eligibility section: overdue status, worst DPD, cycle spend and count, account
+age, utilisation, restrictive block codes, an open duplicate, a cooling-off
+period, and request-count and amount caps over a window. Each policy also carries
+free-text agent instructions. `cms/services/agent_brief.py` turns all of this into
+the sentences the agents read at the start of every session; the policy screen
+previews the same text live. Activating a version is what changes agent behaviour.
+The new request types are card upgrade (along the policy's variant path, with
+approval), domestic/international usage on or off, statement re-send (capped), and
+address update (cooling-off period). OTP caller verification is off; set
+`CMS_REQUIRE_CALLER_VERIFICATION=1` to turn it back on.
+
+**Outbound calls** — two more CAMPAIGN policies. `CAMPAIGN_SURPLUS_REFUND` queues
+a call when a surplus has sat unused past `min_surplus_age_days` (7); the
+start-of-day job `SURPLUS_REFUND_SCAN` runs this check on every business date, last
+in each day type. The agent
+captures the beneficiary bank account (IFSC and account number validated, stored
+masked) and raises a SURPLUS_WITHDRAWAL request for approval. `CAMPAIGN_DISPUTE_FORM`
+queues a call as soon as a dispute opens. The agent completes the dispute form:
+reason code, description, whether the card is with the customer, and merchant
+contact. Staff can do either step by hand from the Voice Agents queue or the
+dispute page.
+
 **Statement e-mails** — the only communications log. Each statement e-mail is
 logged with its delivery status and can be resent.
 
@@ -167,7 +190,7 @@ cms/api/             HTTP surface + serialisers
 cms/seed.py          reproducible synthetic client, programs and scenarios
 crm/api.py           service requests + support context
 crm/web/             console (index.html, app.js, workbench.js, enhance.js, styles.css, workbench.css)
-cms/tests/           250 tests: ledger, cycles, statements, limits, loans, batch, policies
+cms/tests/           262 tests: ledger, cycles, statements, limits, loans, batch, policies
 docs/                specification review, architecture, implementation notes
 ```
 

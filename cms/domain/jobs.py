@@ -2,7 +2,7 @@
 
 Two tables describe the schedule:
 
-* ``JobDefinition`` - the eight jobs, each pinned to a phase. The phase is a
+* ``JobDefinition`` - the nine jobs, each pinned to a phase. The phase is a
   property of the job, not of the schedule: financial charge accrual always runs
   at end of day, DPD never does.
 * ``JobSequence`` - for each day type, the ordered list. Sequence numbers are
@@ -28,6 +28,7 @@ DPD_COUNTER = "DPD_COUNTER_UPDATE"
 DPD_BUCKET = "DPD_BUCKET_BALANCE_UPDATE"
 LPC_ACCRUAL = "LATE_PAYMENT_CHARGE_ACCRUAL"
 LPC_LIQUIDATION = "LATE_PAYMENT_CHARGE_LIQUIDATION"
+SURPLUS_SCAN = "SURPLUS_REFUND_SCAN"
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,9 @@ JOB_DEFINITIONS: tuple[JobDef, ...] = (
            "Accrue a late payment charge on bills that missed their due date."),
     JobDef(LPC_LIQUIDATION, "Late payment charge liquidation", SOD,
            "Post accrued late payment charges and GST once the grace period expires."),
+    JobDef(SURPLUS_SCAN, "Surplus refund call scan", SOD,
+           "Queue an outbound bank-details call for every surplus unused past the program's "
+           "CAMPAIGN_SURPLUS_REFUND ageing threshold."),
 )
 
 #: (day type, sequence, job code). The phase comes from the definition above.
@@ -64,6 +68,7 @@ SCHEDULE: dict[str, tuple[tuple[int, str], ...]] = {
         (2, FC_ACCRUAL),
         (3, DPD_COUNTER),
         (4, DPD_BUCKET),
+        (5, SURPLUS_SCAN),
     ),
     DayType.BILLING_CYCLE_END.value: (
         (1, SNAPSHOT),
@@ -72,6 +77,7 @@ SCHEDULE: dict[str, tuple[tuple[int, str], ...]] = {
         (4, BILL_GENERATION),
         (5, DPD_COUNTER),
         (6, DPD_BUCKET),
+        (7, SURPLUS_SCAN),
     ),
     DayType.PAYMENT_DUE_DATE.value: (
         (1, SNAPSHOT),
@@ -79,6 +85,7 @@ SCHEDULE: dict[str, tuple[tuple[int, str], ...]] = {
         (3, DPD_COUNTER),
         (4, DPD_BUCKET),
         (5, LPC_ACCRUAL),
+        (6, SURPLUS_SCAN),
     ),
     DayType.REAL_DUE_DATE.value: (
         (1, SNAPSHOT),
@@ -86,6 +93,7 @@ SCHEDULE: dict[str, tuple[tuple[int, str], ...]] = {
         (3, DPD_COUNTER),
         (4, DPD_BUCKET),
         (5, LPC_LIQUIDATION),
+        (6, SURPLUS_SCAN),
     ),
 }
 

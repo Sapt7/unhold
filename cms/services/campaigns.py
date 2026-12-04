@@ -18,8 +18,9 @@ from cms.core import clock
 from cms.core.errors import NotFound
 from cms.core.ids import new
 from cms.domain.enums import PolicyCategory
-from cms.models import (Account, Bill, BucketBalance, Customer, Delinquency,
-                        OutboundCampaignTask, Program)
+from cms.models import (Account, Bill, BucketBalance, Customer, Delinquency, Dispute,
+                        DisputeForm, LedgerEntry, OutboundCampaignTask, Program,
+                        ServiceRequest)
 from cms.services.policy import PolicyEngine
 
 
@@ -214,6 +215,131 @@ class CampaignService:
         self.session.flush()
         return created
 
+    # -- surplus refund ----------------------------------------------------
+    def surplus_age(self, account_id: str, as_of: date | None = None) -> tuple[int, int]:
+        """(surplus balance, days since the balance last rose above zero)."""
+        today = as_of or clock.today()
+        rows = list(self.session.execute(
+            select(LedgerEntry.value_date, LedgerEntry.entry_direction,
+                   LedgerEntry.transaction_amount_paise)
+            .where(LedgerEntry.account_id == account_id, LedgerEntry.ledger_code == "SURPLUS")
+            .order_by(LedgerEntry.value_date, LedgerEntry.posted_at)))
+        balance, since = 0, None
+        for value_date, direction, amount in rows:
+            before = balance
+            balance += int(amount or 0) if direction == "C" else -int(amount or 0)
+            if before <= 0 < balance:
+                since = value_date
+            elif balance <= 0:
+                since = None
+        if balance <= 0 or since is None:
+            return max(balance, 0), 0
+        return balance, (today - since).days
+
+    def run_surplus_refund_campaign(self, *, as_of: date | None = None,
+                                    program_id: str | None = None,
+                                    account_ids: list[str] | None = None
+                                    ) -> list[OutboundCampaignTask]:
+        today = as_of or clock.today()
+        created: list[OutboundCampaignTask] = []
+        for prog in self._programs(program_id):
+            pol = self.policies.optional(prog.program_id, "CAMPAIGN_SURPLUS_REFUND",
+                                         category=PolicyCategory.CAMPAIGN.value)
+            if not pol:
+                continue
+            rules = pol.rules or {}
+            min_age = int(rules.get("min_surplus_age_days") or 7)
+            min_amt = int(rules.get("min_surplus_paise") or 0)
+            max_attempts = int(rules.get("max_attempts") or 3)
+            stmt = select(Account).where(Account.program_id == prog.program_id,
+                                         Account.account_status == "ACTIVE")
+            if account_ids is not None:
+                stmt = stmt.where(Account.account_id.in_(account_ids))
+            accounts = self.session.scalars(stmt)
+            for acc in accounts:
+                balance, age = self.surplus_age(acc.account_id, today)
+                if balance < max(min_amt, 1) or age < min_age:
+                    continue
+                if self._open_reference_task(acc.account_id, "SURPLUS_REFUND", max_attempts):
+                    continue
+                open_withdrawal = self.session.scalar(select(ServiceRequest).where(
+                    ServiceRequest.account_id == acc.account_id,
+                    ServiceRequest.catalogue_code == "SURPLUS_WITHDRAWAL",
+                    ServiceRequest.service_request_status.in_(
+                        ["OPEN", "PENDING_APPROVAL", "IN_PROGRESS"])))
+                if open_withdrawal:
+                    continue
+                task = OutboundCampaignTask(
+                    task_id=new("campaign_task"), program_id=prog.program_id,
+                    account_id=acc.account_id, customer_id=acc.customer_id,
+                    campaign_type="SURPLUS_REFUND", policy_code=pol.policy_code,
+                    trigger_reason=(f"Surplus INR {balance / 100:,.2f} unused for {age} days "
+                                    f"(threshold {min_age})"),
+                    amount_due_paise=balance, status="QUEUED", scheduled_for=today,
+                    reference_type="SURPLUS", reference_id=acc.account_id)
+                self.session.add(task)
+                created.append(task)
+        self.session.flush()
+        return created
+
+    # -- dispute form -------------------------------------------------------
+    def queue_dispute_form(self, dispute: Dispute, *, as_of: date | None = None
+                           ) -> OutboundCampaignTask | None:
+        """Queue the form call for a newly opened dispute, if the program asks for one."""
+        account = self.session.get(Account, dispute.account_id)
+        if not account:
+            return None
+        pol = self.policies.optional(account.program_id, "CAMPAIGN_DISPUTE_FORM",
+                                     category=PolicyCategory.CAMPAIGN.value)
+        if not pol or dispute.dispute_status != "OPEN":
+            return None
+        if self.session.scalar(select(DisputeForm).where(
+                DisputeForm.dispute_id == dispute.dispute_id)):
+            return None
+        existing = self.session.scalar(select(OutboundCampaignTask).where(
+            OutboundCampaignTask.reference_type == "DISPUTE",
+            OutboundCampaignTask.reference_id == dispute.dispute_id,
+            OutboundCampaignTask.status.in_(["QUEUED", "IN_PROGRESS", "NO_ANSWER"])))
+        if existing:
+            return None
+        task = OutboundCampaignTask(
+            task_id=new("campaign_task"), program_id=account.program_id,
+            account_id=account.account_id, customer_id=account.customer_id,
+            campaign_type="DISPUTE_FORM", policy_code=pol.policy_code,
+            trigger_reason=(f"Dispute #{dispute.dispute_number or dispute.dispute_id} for "
+                            f"INR {dispute.amount_paise / 100:,.2f} needs its form"
+                            + (f": {dispute.reason}" if dispute.reason else ""))[:240],
+            amount_due_paise=dispute.amount_paise, status="QUEUED",
+            scheduled_for=as_of or clock.today(),
+            reference_type="DISPUTE", reference_id=dispute.dispute_id)
+        self.session.add(task)
+        self.session.flush()
+        return task
+
+    def run_dispute_form_campaign(self, *, as_of: date | None = None,
+                                  program_id: str | None = None) -> list[OutboundCampaignTask]:
+        stmt = select(Dispute).where(Dispute.dispute_status == "OPEN")
+        if program_id:
+            stmt = stmt.join(Account, Account.account_id == Dispute.account_id).where(
+                Account.program_id == program_id)
+        created = []
+        for dispute in self.session.scalars(stmt):
+            task = self.queue_dispute_form(dispute, as_of=as_of)
+            if task:
+                created.append(task)
+        return created
+
+    def _open_reference_task(self, account_id: str, campaign_type: str,
+                             max_attempts: int) -> bool:
+        rows = list(self.session.scalars(select(OutboundCampaignTask).where(
+            OutboundCampaignTask.account_id == account_id,
+            OutboundCampaignTask.campaign_type == campaign_type)))
+        if any(r.status in ("QUEUED", "IN_PROGRESS") for r in rows):
+            return True
+        if any(r.status in ("BANK_DETAILS_CAPTURED", "DECLINED") for r in rows):
+            return True
+        return sum(1 for r in rows if r.status == "NO_ANSWER") >= max_attempts
+
     def run_all(
         self,
         *,
@@ -225,10 +351,14 @@ class CampaignService:
             as_of=as_of, program_id=program_id, include_within_window=include_within_window
         )
         collections = self.run_collections_campaign(as_of=as_of, program_id=program_id)
+        surplus = self.run_surplus_refund_campaign(as_of=as_of, program_id=program_id)
+        disputes = self.run_dispute_form_campaign(as_of=as_of, program_id=program_id)
         return {
             "pre_due_created": len(pre_due),
             "collections_created": len(collections),
-            "tasks": [self.serialize(t) for t in pre_due + collections],
+            "surplus_refund_created": len(surplus),
+            "dispute_form_created": len(disputes),
+            "tasks": [self.serialize(t) for t in pre_due + collections + surplus + disputes],
         }
 
     def list_tasks(
@@ -330,4 +460,8 @@ class CampaignService:
             "service_request_id": t.service_request_id,
             "outcome_summary": t.outcome_summary,
             "scheduled_for": t.scheduled_for.isoformat() if t.scheduled_for else None,
+            "reference_type": t.reference_type,
+            "reference_id": t.reference_id,
+            "attempts": t.attempts or 0,
+            "created_at": t.created_at.isoformat() if t.created_at else None,
         }

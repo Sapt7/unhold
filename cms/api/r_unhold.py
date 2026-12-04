@@ -49,7 +49,7 @@ class VoiceServiceRequestCreate(BaseModel):
     agent_code: str | None = Field(default=None, max_length=64)
 
 ACTION_TYPES = ("QUERY", "SERVICE_REQUEST", "AUTHORISATION", "SETTLEMENT",
-                "PAYMENT", "ESCALATION", "DISCLOSURE")
+                "PAYMENT", "ESCALATION", "DISCLOSURE", "DISPUTE")
 
 
 def _agent(a: VoiceAgent, sessions: list[VoiceSession],
@@ -491,8 +491,19 @@ async def call_outbound_task(
     task = session.get(OutboundCampaignTask, task_id)
     if not task:
         raise NotFound("outbound campaign task not found", details={"task_id": task_id})
+    from cms.models import Customer
+    cust = session.get(Customer, task.customer_id)
+    sample = {
+        "SURPLUS_REFUND": (
+            f"Yes please refund it. Name is {cust.customer_full_name if cust else 'Account Holder'}, "
+            "bank is HDFC Bank, account 50100234567891, IFSC HDFC0001234, savings account."),
+        "DISPUTE_FORM": (
+            "The order was never delivered and the merchant cancelled it but did not refund me. "
+            "I contacted the merchant by email. The card is with me."),
+    }.get(task.campaign_type)
     default_msg = (
         payload.customer_response
+        or sample
         or (
             f"Customer answered outbound {task.campaign_type} call. "
             + (
@@ -502,6 +513,10 @@ async def call_outbound_task(
             )
         )
     )
+    if task.status not in ("QUEUED", "IN_PROGRESS", "NO_ANSWER"):
+        from cms.core.errors import Conflict
+        raise Conflict("this outbound task is already closed", code="TASK_CLOSED",
+                       details={"status": task.status})
     result = await run_agent_turn(
         task.account_id,
         default_msg,
@@ -516,3 +531,50 @@ async def call_outbound_task(
         "task": CampaignService(session).serialize(updated) if updated else None,
         "agent_turn": result,
     }
+
+
+class BeneficiaryCapture(BaseModel):
+    account_holder_name: str = Field(min_length=2, max_length=140)
+    bank_name: str = Field(default="", max_length=120)
+    account_number: str = Field(min_length=9, max_length=24)
+    ifsc_code: str = Field(min_length=11, max_length=11)
+    account_type: str = "SAVINGS"
+
+
+@router.post("/campaigns/tasks/{task_id}/beneficiary", status_code=201,
+             summary="Record surplus refund bank details for a task (staff-entered)")
+def capture_task_beneficiary(task_id: str, payload: BeneficiaryCapture,
+                             session: Session = Depends(db), actor_name: str = Depends(actor)):
+    from cms.services.surplus import SurplusRefundService
+
+    return SurplusRefundService(session).capture_from_call(
+        task_id, actor=actor_name, **payload.model_dump())
+
+
+class CallOutcome(BaseModel):
+    outcome: str = Field(pattern="^(NO_ANSWER|DECLINED|CALLBACK)$")
+    note: str | None = Field(default=None, max_length=400)
+
+
+@router.post("/campaigns/tasks/{task_id}/outcome",
+             summary="Record a call that did not complete the task")
+def record_task_outcome(task_id: str, payload: CallOutcome,
+                        session: Session = Depends(db), actor_name: str = Depends(actor)):
+    from cms.services.surplus import SurplusRefundService
+
+    task = SurplusRefundService(session).record_outcome(
+        task_id, outcome=payload.outcome, note=payload.note, actor=actor_name)
+    return {"task": CampaignService(session).serialize(task)}
+
+
+@router.get("/campaigns/summary", summary="Outbound queue counts by campaign and status")
+def outbound_summary(session: Session = Depends(db)):
+    from sqlalchemy import func as _f
+
+    rows = session.execute(select(OutboundCampaignTask.campaign_type, OutboundCampaignTask.status,
+                                  _f.count()).group_by(OutboundCampaignTask.campaign_type,
+                                                       OutboundCampaignTask.status))
+    out: dict[str, dict[str, int]] = {}
+    for ctype, status, n in rows:
+        out.setdefault(ctype, {})[status] = int(n)
+    return {"by_campaign": out}

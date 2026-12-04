@@ -152,6 +152,40 @@ def _attach_standard_policies(client: TestClient, program_id: str, programme_cod
             "agent_code": "outbound.collections",
         },
     )
+    _attach(
+        "SUPPORT",
+        "SUPPORT_BASE_QUERY",
+        "Support Policy: Base Query Handling",
+        {
+            "policy_setup_type": "SUPPORT",
+            "applies_to_category": "QUERY",
+            "catalogue_code": "*",
+            "tagged_deterministic_policy_code": "BILL_MINIMUM_DUE",
+            "require_policy_lookup": False,
+            "agent_instructions": (
+                "All query-type requests do NOT require any policy lookup or pre-flight approval. "
+                "Answer immediately from authoritative Core CMS data using answer_customer_query."
+            ),
+        },
+        "Configurable base instruction for Query Agent.",
+    )
+    _attach(
+        "SUPPORT",
+        "SUPPORT_BASE_COMPLAINT",
+        "Support Policy: Base Complaint Acceptance",
+        {
+            "policy_setup_type": "SUPPORT",
+            "applies_to_category": "COMPLAINT",
+            "catalogue_code": "*",
+            "tagged_deterministic_policy_code": "SR_PERMISSIBLE_CHARGEBACK",
+            "allow_all_complaints": True,
+            "agent_instructions": (
+                "Base policy: Accept and log ANY type of customer complaint into the system. "
+                "Gather relevant reference IDs, log via log_complaint_or_dispute, and quote the SR ID."
+            ),
+        },
+        "Configurable base instruction for Complaint Agent.",
+    )
 
     # Copy block code definitions onto the new program
     with session_scope() as db:
@@ -201,7 +235,11 @@ def build_test_matrix() -> dict[str, Any]:
                 "grace_days": grace,
                 "default_bill_type": btype,
                 "gst_bp": 1800,
-            }))
+            }, headers={"X-Actor": "product.maker"}))
+            _must(client.post(
+                f"{CMS}/programs/{created['program_id']}/activate",
+                headers={"X-Actor": "product.checker"},
+            ))
             prog_ids[code] = created["program_id"]
             _attach_standard_policies(client, created["program_id"], code, cday)
 

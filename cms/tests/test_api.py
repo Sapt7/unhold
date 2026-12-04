@@ -262,8 +262,9 @@ def test_job_schedule_is_exposed_over_the_api(client):
     assert [j["job_code"] for j in day_types["BILLING_CYCLE_END"]][:4] == [
         "EOD_SNAPSHOT_BALANCES", "FINANCIAL_CHARGE_ACCRUAL",
         "FINANCIAL_CHARGE_LIQUIDATION", "BILL_GENERATION"]
-    assert day_types["PAYMENT_DUE_DATE"][-1]["job_code"] == "LATE_PAYMENT_CHARGE_ACCRUAL"
-    assert day_types["REAL_DUE_DATE"][-1]["job_code"] == "LATE_PAYMENT_CHARGE_LIQUIDATION"
+    assert day_types["PAYMENT_DUE_DATE"][-2]["job_code"] == "LATE_PAYMENT_CHARGE_ACCRUAL"
+    assert day_types["REAL_DUE_DATE"][-2]["job_code"] == "LATE_PAYMENT_CHARGE_LIQUIDATION"
+    assert all(jobs[-1]["job_code"] == "SURPLUS_REFUND_SCAN" for jobs in day_types.values())
 
 
 def test_day_type_endpoint_and_eod_run(client):

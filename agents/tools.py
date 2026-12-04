@@ -3,14 +3,17 @@
 Security & Reliability guarantees:
 - Safe JSON parsing (`_parse_json_params`) so malformed LLM tool inputs return
   structured errors instead of raising unhandled exceptions.
-- Step-up verification guard (`SENSITIVE_SR_CODES`): PII/account-closure/payout
-  mutations require `CURRENT_CALLER_VERIFIED=True` (or are forced to NSTP review).
+- Every request type with an active SERVICE_REQUEST policy is evaluated before it
+  is logged; the policy's eligibility checks decide, not a hard-coded list.
+- Caller step-up verification (OTP) is switched off for now; set
+  `CMS_REQUIRE_CALLER_VERIFICATION=1` to require it for `SENSITIVE_SR_CODES`.
 - Every tool automatically records a `VoiceAction` against the active `VoiceSession`.
 """
 from __future__ import annotations
 
 import contextvars
 import json
+import os
 from datetime import date
 from typing import Any
 
@@ -41,6 +44,10 @@ SENSITIVE_SR_CODES = {
     "SURPLUS_WITHDRAWAL",
     "ACCOUNT_CLOSURE",
 }
+
+
+def _verification_required() -> bool:
+    return os.getenv("CMS_REQUIRE_CALLER_VERIFICATION", "0").lower() in ("1", "true", "yes")
 
 
 def _parse_json_params(raw: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -147,9 +154,9 @@ def log_service_request(
         elif sr_code == "ONE_TIME_SETTLEMENT":
             params.setdefault("waiver_amount_paise", int(requested_amount_paise))
 
-    # Prompt-injection & BOLA defense: sensitive PII/closure/payout mutations require
-    # caller verification; if unverified, refuse direct execution.
-    if sr_code in SENSITIVE_SR_CODES and not CURRENT_CALLER_VERIFIED.get():
+    # Optional step-up verification for sensitive PII/closure/payout mutations.
+    if (_verification_required() and sr_code in SENSITIVE_SR_CODES
+            and not CURRENT_CALLER_VERIFIED.get()):
         return {
             "ok": False,
             "logged": False,
@@ -161,14 +168,17 @@ def log_service_request(
         override_wf = None
         override_team = None
         evaluation = None
-        if sr_code in POLICY_GOVERNED_SR_CODES:
-            evaluation = DEFAULT_GATEWAY.evaluate_sr_policy(
-                account_id,
-                sr_code,
-                fee_policy_code=fee_policy_code.upper() if fee_policy_code else None,
-                fee_charge_id=params.get("fee_charge_id"),
-                requested_amount_paise=requested_amount_paise if requested_amount_paise > 0 else None,
-            )
+        evaluation = DEFAULT_GATEWAY.evaluate_sr_policy(
+            account_id,
+            sr_code,
+            fee_policy_code=fee_policy_code.upper() if fee_policy_code else None,
+            fee_charge_id=params.get("fee_charge_id"),
+            requested_amount_paise=requested_amount_paise if requested_amount_paise > 0 else None,
+        )
+        if (evaluation.get("reason_code") == "POLICY_NOT_CONFIGURED"
+                and sr_code not in POLICY_GOVERNED_SR_CODES):
+            evaluation = None  # no policy for this type: the catalogue workflow applies
+        if evaluation is not None:
             if not evaluation["permitted"]:
                 return {
                     "ok": False,
@@ -297,3 +307,68 @@ def escalate_to_human_agent(reason: str) -> dict[str, Any]:
         description=f"Escalated to human agent: {reason}",
     )
     return {"ok": True, "escalated": True, "reason": reason}
+
+
+def capture_beneficiary_bank_details(
+    task_id: str,
+    account_holder_name: str,
+    account_number: str,
+    ifsc_code: str,
+    bank_name: str = "",
+    account_type: str = "SAVINGS",
+) -> dict[str, Any]:
+    """Record the bank account an aged surplus should be refunded to.
+
+    Validates the account number (9-18 digits) and IFSC (e.g. HDFC0001234), stores a
+    masked beneficiary and logs a SURPLUS_WITHDRAWAL request for team approval.
+    """
+    try:
+        res = DEFAULT_GATEWAY.capture_beneficiary(
+            task_id, account_holder_name=account_holder_name, bank_name=bank_name,
+            account_number=account_number, ifsc_code=ifsc_code, account_type=account_type,
+            actor=CURRENT_AGENT_CODE.get(), voice_session_id=CURRENT_VOICE_SESSION_ID.get())
+        DEFAULT_GATEWAY.record_voice_action(
+            CURRENT_VOICE_SESSION_ID.get(),
+            action_type="SERVICE_REQUEST",
+            reference_type="SERVICE_REQUEST",
+            reference_id=res["service_request_id"],
+            description=(f"Surplus refund bank details captured: {res['bank_name']} "
+                         f"{res['account_masked']} ({res['ifsc_code']})"),
+            amount_paise=res["amount_paise"],
+        )
+        return {"ok": True, **res}
+    except ApiError as exc:
+        return {"ok": False, "error": exc.code, "message": exc.message}
+
+
+def submit_dispute_form(
+    task_id: str,
+    reason_code: str,
+    description: str,
+    card_in_possession: bool = True,
+    merchant_contacted: bool = False,
+    merchant_contact_date_iso: str = "",
+) -> dict[str, Any]:
+    """Submit the dispute form collected on an outbound dispute-form call.
+
+    reason_code is one of the program's allowed codes, e.g. NOT_RECEIVED,
+    DUPLICATE_CHARGE, AMOUNT_MISMATCH, UNAUTHORISED, CANCELLED_NOT_REFUNDED,
+    DEFECTIVE_GOODS, OTHER.
+    """
+    try:
+        contact_date = date.fromisoformat(merchant_contact_date_iso) if merchant_contact_date_iso else None
+        res = DEFAULT_GATEWAY.submit_dispute_form(
+            task_id, reason_code=reason_code, description=description,
+            card_in_possession=card_in_possession, merchant_contacted=merchant_contacted,
+            merchant_contact_date=contact_date, actor=CURRENT_AGENT_CODE.get(),
+            voice_session_id=CURRENT_VOICE_SESSION_ID.get())
+        DEFAULT_GATEWAY.record_voice_action(
+            CURRENT_VOICE_SESSION_ID.get(),
+            action_type="DISPUTE",
+            reference_type="DISPUTE",
+            reference_id=res["dispute_id"],
+            description=f"Dispute form submitted ({res['reason_code']}): {description}"[:240],
+        )
+        return {"ok": True, **res}
+    except (ApiError, ValueError) as exc:
+        return {"ok": False, "error": getattr(exc, "code", "INVALID"), "message": str(exc)}

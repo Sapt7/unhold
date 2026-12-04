@@ -126,6 +126,43 @@ class InProcessCmsGateway:
                 )
             )
 
+    def capture_beneficiary(self, task_id: str, *, account_holder_name: str, bank_name: str,
+                            account_number: str, ifsc_code: str, account_type: str,
+                            actor: str, voice_session_id: str | None) -> dict[str, Any]:
+        from cms.services.surplus import SurplusRefundService
+
+        with session_scope() as session:
+            return SurplusRefundService(session).capture_from_call(
+                task_id, account_holder_name=account_holder_name, bank_name=bank_name,
+                account_number=account_number, ifsc_code=ifsc_code,
+                account_type=account_type, actor=actor, voice_session_id=voice_session_id)
+
+    def submit_dispute_form(self, task_id: str, *, reason_code: str, description: str,
+                            card_in_possession: bool | None, merchant_contacted: bool | None,
+                            merchant_contact_date: date | None, actor: str,
+                            voice_session_id: str | None) -> dict[str, Any]:
+        from cms.models import OutboundCampaignTask
+        from cms.services.disputes import DisputeService
+        from cms.services.ledger import record_operation
+
+        with session_scope() as session:
+            task = session.get(OutboundCampaignTask, task_id)
+            if not task or task.reference_type != "DISPUTE":
+                from cms.core.errors import NotFound
+                raise NotFound("dispute form task not found", details={"task_id": task_id})
+            form = DisputeService(session).submit_form(
+                task.reference_id, reason_code=reason_code, description=description,
+                card_in_possession=card_in_possession, merchant_contacted=merchant_contacted,
+                merchant_contact_date=merchant_contact_date, submitted_by=actor,
+                submitted_via="VOICE", voice_session_id=voice_session_id, task_id=task_id)
+            record_operation(session, "DISPUTE_FORM_SUBMIT", actor=actor,
+                             account_id=task.account_id,
+                             payload={"dispute_id": task.reference_id, "task_id": task_id,
+                                      "reason_code": form.reason_code},
+                             result={"dispute_form_id": form.dispute_form_id})
+            return {"dispute_id": task.reference_id, "dispute_form_id": form.dispute_form_id,
+                    "reason_code": form.reason_code, "task_status": task.status}
+
     def mark_session_escalated(self, session_id: str | None, reason: str) -> None:
         if not session_id:
             return

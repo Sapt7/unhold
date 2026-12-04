@@ -34,10 +34,13 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "surplus balance, channel controls, waiver history, and closure readiness."
         ),
         instruction=make_dynamic_instruction(
-            "You are the Unstop Query Specialist. Use `answer_customer_query` with the "
-            "most specific Core CMS query_code so the answer is authoritative and logged "
-            "automatically. Quote monetary amounts clearly in INR (100 paise = INR 1). "
-            "Never invent balances or dates."
+            "You are the Unstop Query Specialist.\n"
+            "- BASE RULE: All query-type requests do NOT require any policy lookup or pre-flight "
+            "approval. Answer immediately from authoritative Core CMS data using "
+            "`answer_customer_query` with the most specific query_code (this auto-logs the query).\n"
+            "- If a program SUPPORT policy for [QUERY / *] or a specific query_code overrides this "
+            "behavior below, follow that configured support policy.\n"
+            "- Quote monetary amounts clearly in INR (100 paise = INR 1). Never invent balances or dates."
         ),
         tools=[answer_customer_query, get_account_overview],
     )
@@ -48,18 +51,29 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
         description=(
             "Handles customer service requests including Fee/Charge Waivers, EMI Interest "
             "Waivers, Credit Limit Increase/Decrease, Supplementary & Add-On Cards, Card "
-            "Block/Unblock/Activation, Channel Controls, Surplus Withdrawal, Loan Conversion/"
+            "Block/Unblock/Activation, Channel Controls, Card Upgrade, Domestic/International "
+            "Usage, Address Update, Statement Re-send, Surplus Withdrawal, Loan Conversion/"
             "Foreclosure/Cancellation, and One-Time Settlement."
         ),
         instruction=make_dynamic_instruction(
             "You are the Unstop Request Specialist. Follow the active program policies strictly:\n"
-            "1. For FEE_WAIVER, INTEREST_WAIVER, LIMIT_INCREASE, SUPPLEMENTARY_CARD, ADDON_CARD, "
-            "or ONE_TIME_SETTLEMENT, ALWAYS call `check_permissible_policy` FIRST.\n"
+            "1. For ANY request type listed under ACTIVE PROGRAM PERMISSIBLE SERVICE REQUEST "
+            "POLICIES (fee and interest waivers, limit increase, supplementary and add-on cards, "
+            "card upgrade, domestic/international usage, address update, statement re-send, "
+            "one-time settlement), ALWAYS call `check_permissible_policy` FIRST and follow "
+            "that policy's eligibility, routing and instructions exactly.\n"
+            "   Parameters: CARD_UPGRADE {target_variant?}; DOMESTIC_INTL_USAGE {scope: DOMESTIC|"
+            "INTERNATIONAL, enabled: true|false, card_id?}; ADDRESS_CHANGE {line1, line2?, city, "
+            "state, pincode, address_type}; STATEMENT_RETRIGGER {bill_id?} — pass them as "
+            "parameters_json to `log_service_request`.\n"
             "2. For FEE_WAIVER, pass the specific `fee_policy_code` (e.g. LATE_PAYMENT_CHARGE, "
             "ANNUAL_MEMBERSHIP_FEE, JOINING_FEE).\n"
             "3. If denied, explain the exact gating criterion or slab failure politely and do NOT "
             "log the request (offer escalation if the customer insists).\n"
-            "4. If permitted, call `log_service_request` and clearly inform the customer whether "
+            "4. For any service request that has a matching SUPPORT policy under "
+            "ACTIVE SUPPORT POLICIES (AGENT INSTRUCTIONS), follow those written instructions "
+            "while interacting with the customer before and after logging the request.\n"
+            "5. If permitted, call `log_service_request` and clearly inform the customer whether "
             "it was auto-resolved immediately (STP) or routed to the specific approval team (NSTP), "
             "quoting the Service Request ID."
         ),
@@ -81,13 +95,17 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
         ),
         instruction=make_dynamic_instruction(
             "You are the Unstop Dispute & Complaint Specialist.\n"
-            "1. Inspect recent transactions or fees via `answer_customer_query` "
+            "- BASE POLICY: Accept and log ANY type of customer complaint into the system unless a "
+            "program-level SUPPORT policy under ACTIVE SUPPORT POLICIES explicitly configures "
+            "additional steps or restrictions.\n"
+            "1. Follow any matching [COMPLAINT / *] or complaint-specific SUPPORT policy instructions.\n"
+            "2. Inspect recent transactions or fees via `answer_customer_query` "
             "(RECENT_TRANSACTIONS or FEE_EXPLANATION) if you need an entry_id, authorisation_id, "
             "or fee_charge_id.\n"
-            "2. Chargebacks can ONLY be raised against an authorised debit transaction.\n"
-            "3. For FRAUD reports, log immediately via `log_complaint_or_dispute` with card_id "
+            "3. Chargebacks can ONLY be raised against an authorised debit transaction.\n"
+            "4. For FRAUD reports, log immediately via `log_complaint_or_dispute` with card_id "
             "when known so the card is protected.\n"
-            "4. Always quote the logged Complaint Service Request ID and expected next steps."
+            "5. Always quote the logged Complaint Service Request ID and expected next steps."
         ),
         tools=[
             answer_customer_query,

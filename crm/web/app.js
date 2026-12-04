@@ -759,6 +759,69 @@ document.addEventListener("click", async (e) => {
 
   const policyProgram = e.target.closest("[data-policy-program]");
   if (policyProgram) { state.policyProgram = policyProgram.dataset.policyProgram; state.selectedPolicyId = null; renderPolicies(); return; }
+  const openCreateProg = e.target.closest("[data-program-create-open]");
+  if (openCreateProg) { state.selectedProgramId = null; state.creatingProgram = true; renderPrograms(); return; }
+  if (e.target.closest("[data-program-create-cancel]")) { state.creatingProgram = false; renderPrograms(); return; }
+  const openCreatePol = e.target.closest("[data-policy-create-open]");
+  if (openCreatePol) {
+    state.selectedPolicyId = null;
+    state.policyCopyDraft = null;
+    state.creatingPolicy = true;
+    renderPolicies();
+    return;
+  }
+  const copyPol = e.target.closest("[data-policy-copy]");
+  if (copyPol) {
+    e.stopPropagation();
+    const src = (state.policies || []).find((x) => x.policy_id === copyPol.dataset.policyCopy);
+    if (src) {
+      const isSup = (src.policy_setup_type === "SUPPORT" || src.policy_setup_type === "NON_DETERMINISTIC" || src.policy_category === "SUPPORT");
+      const rawApplies = String(src.rules?.applies_to_category || "SUPPORT").toUpperCase();
+      const normApplies = (rawApplies === "COMPLAINT" || rawApplies === "COMPLAINTS")
+        ? "COMPLAINTS"
+        : (rawApplies === "QUERY" || rawApplies === "QUERIES")
+          ? "QUERIES"
+          : "SUPPORT";
+      state.policyCreateSetup = isSup ? "NON_DETERMINISTIC" : "DETERMINISTIC";
+      state.policyCreateProgram = src.program_id || state.policyProgram;
+      state.policyCreateApplies = normApplies;
+      if (!isSup && ["FEE", "LOAN", "BILL", "BILLING_CYCLE"].includes(src.policy_category)) {
+        state.policyCreateDetCat = src.policy_category;
+      }
+      state.policyCopyDraft = {
+        source_id: src.policy_id,
+        policy_code: `${src.policy_code}_COPY`,
+        policy_category: src.policy_category,
+        policy_name: `Copy of ${src.policy_name || humanize(src.policy_code)}`,
+        rules: src.rules || {},
+      };
+      state.selectedPolicyId = null;
+      state.creatingPolicy = true;
+      renderPolicies();
+    }
+    return;
+  }
+  if (e.target.closest("[data-policy-create-cancel]")) {
+    state.creatingPolicy = false;
+    state.policyCopyDraft = null;
+    renderPolicies();
+    return;
+  }
+  const activateProg = e.target.closest("[data-activate-program]");
+  if (activateProg) {
+    const res = await confirmDialog({
+      title: "Approve & Activate Program",
+      message: "Activating this drafted program makes it live for customer onboarding and policies. Proceed?",
+      confirmLabel: "Approve & Activate",
+    });
+    if (!res.confirmed) return;
+    try {
+      await api(`${CMS}/programs/${encodeURIComponent(activateProg.dataset.activateProgram)}/activate`, { method: "POST" });
+      toast("Program approved and activated.", "ok");
+      renderPrograms();
+    } catch (err) { toast(`${err.code || "ERROR"}: ${err.message}`, "error"); }
+    return;
+  }
   const activate = e.target.closest("[data-activate-policy]");
   if (activate) {
     const res = await confirmDialog({
@@ -786,7 +849,7 @@ document.addEventListener("click", async (e) => {
   if (runCamp) {
     api(`${CMS}/unhold/campaigns/run`, { method: "POST", body: { include_within_window: true } })
       .then((res) => {
-        toast(`Outbound campaigns queued: ${res.pre_due_created} Pre-Due, ${res.collections_created} Collections/OTS.`, "ok");
+        toast(`Queued: ${res.pre_due_created} pre-due, ${res.collections_created} collections, ${res.surplus_refund_created || 0} surplus refund, ${res.dispute_form_created || 0} dispute form.`, "ok");
         renderAgents();
       })
       .catch((err) => toast(err.message, "error"));
@@ -2785,8 +2848,61 @@ async function renderPrograms() {
   const body = $("#programs-body");
   if (!body) return;
   try {
-    const progsData = await api(`${CMS}/programs`).catch(() => ({ items: [] }));
+    const [progsData, clientsData, productsData] = await Promise.all([
+      api(`${CMS}/programs`).catch(() => ({ items: [] })),
+      api(`${CMS}/clients`).catch(() => ({ items: [] })),
+      api(`${CMS}/products`).catch(() => ({ items: [] })),
+    ]);
     state.programs = progsData.items || [];
+    const clients = clientsData.items || [];
+    const products = productsData.items || [];
+    const canMake = typeof canFeature === "function" ? canFeature("programs", "create_program") : true;
+    const canCheck = typeof canFeature === "function" ? canFeature("programs", "activate_program") : true;
+    const progTone = (st) => (st === "ACTIVE" ? "ok" : st === "DRAFT" ? "warn" : "plain");
+
+    if (state.creatingProgram) {
+      body.innerHTML = `
+        <div class="ops-bar" style="margin-bottom:14px">
+          <button class="btn btn-secondary btn-sm" type="button" data-program-create-cancel="1">&#8592; Back to Programs</button>
+          <span class="muted">Maker Step · Saved as DRAFT until Checker approves</span>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Create New Program</h2>
+              <p class="hint">Draft a new credit program. A user with Checker permission must approve and activate it before use.</p>
+            </div>
+          </div>
+          <form data-form="program-create" class="form-grid">
+            <div class="field"><label>Client</label>
+              <select name="client_id" required>
+                ${clients.map((c) => `<option value="${esc(c.client_id)}">${esc(c.client_name)} (${esc(c.client_code)})</option>`).join("")}
+              </select></div>
+            <div class="field"><label>Product Type</label>
+              <select name="product_id" required>
+                ${products.map((pr) => `<option value="${esc(pr.product_id)}">${esc(pr.product_name)} (${esc(pr.product_type)})</option>`).join("")}
+              </select></div>
+            <div class="field"><label>Programme Code</label><input name="programme_code" required placeholder="e.g. PLAT_CC" /></div>
+            <div class="field"><label>Program Name</label><input name="program_name" required placeholder="e.g. Platinum Travel Credit Card" /></div>
+            <div class="field"><label>Bill Type</label>
+              <select name="default_bill_type">
+                <option value="STANDARD_MAD_TAD">Standard MAD + TAD</option>
+                <option value="TAD_ONLY">TAD Only</option>
+                <option value="STATEMENT_TO_LOAN">Statement to Loan</option>
+                <option value="TAD_WITH_LOAN_OPTION">TAD with Loan Option</option>
+              </select></div>
+            <div class="field"><label>Interest-Free Days</label><input name="interest_free_days" type="number" min="0" value="20" /></div>
+            <div class="field"><label>Grace Days</label><input name="grace_days" type="number" min="0" value="3" /></div>
+            <div class="field"><label>GST (bp)</label><input name="gst_bp" type="number" min="0" value="1800" /></div>
+            <div class="full btn-row">
+              <button class="btn" type="submit">Draft New Program</button>
+              <button class="btn btn-secondary" type="button" data-program-create-cancel="1">Cancel</button>
+            </div>
+          </form>
+        </div>`;
+      if (typeof renderCrumbs === "function") renderCrumbs();
+      return;
+    }
 
     if (!state.selectedProgramId) {
       body.innerHTML = `
@@ -2796,26 +2912,34 @@ async function renderPrograms() {
               <h2>Programs</h2>
               <p class="hint">Click any program to inspect its configuration, attached policies, and block codes.</p>
             </div>
-            <span class="muted mono">${state.programs.length} programs</span>
+            <div class="btn-row">
+              <span class="muted mono">${state.programs.length} programs</span>
+              ${canMake ? `<button class="btn btn-sm" type="button" data-program-create-open="1">+ New Program</button>` : ""}
+            </div>
           </div>
           <div class="table-wrap"><table class="data">
             <thead><tr><th>Program ID</th><th>Program Name</th><th>Code</th><th>Bill Type</th>
               <th>Currency</th><th class="num">Interest-Free Days</th><th class="num">Grace Days</th>
-              <th class="num">GST %</th><th>Status</th></tr></thead>
+              <th class="num">GST %</th><th>Status</th><th></th></tr></thead>
             <tbody>${state.programs.map((p) => `
               <tr class="row-link" data-program-open="${esc(p.program_id)}">
                 <td class="mono strong">#${esc(String(p.number || "—"))}</td>
-                <td class="strong" style="color:var(--brand)">${esc(p.program_name)}</td>
+                <td class="strong" style="color:var(--brand)">${esc(p.program_name)}
+                  <div class="muted" style="font-size:11px">Maker: ${esc(p.created_by || "seed")}${p.approved_by ? ` · Checker: ${esc(p.approved_by)}` : ""}</div></td>
                 <td class="mono">${esc(p.programme_code)}</td>
                 <td>${esc(humanize(p.default_bill_type))}</td>
                 <td class="mono">${esc(p.currency)}</td>
                 <td class="num">${p.interest_free_days ?? 0}</td>
                 <td class="num">${p.grace_days ?? 0}</td>
                 <td class="num">${((p.gst_bp || 0) / 100).toFixed(2)}%</td>
-                <td>${badge(p.status)}</td>
-              </tr>`).join("") || `<tr><td colspan="9" class="muted">No programs configured.</td></tr>`}</tbody>
+                <td>${badge(p.status, progTone(p.status))}</td>
+                <td>${p.status === "DRAFT" && canCheck
+                  ? `<button class="btn btn-secondary btn-sm" type="button" data-activate-program="${esc(p.program_id)}">Approve &amp; Activate</button>`
+                  : ""}</td>
+              </tr>`).join("") || `<tr><td colspan="10" class="muted">No programs configured.</td></tr>`}</tbody>
           </table></div>
         </div>`;
+      if (typeof renderCrumbs === "function") renderCrumbs();
       return;
     }
 
@@ -2953,6 +3077,12 @@ const POLICY_PARAM_DESC = {
   ots_min_dpd: "Minimum Days Past Due required before the agent may offer an OTS settlement.",
   bucket_playbooks: "Bucket-wise conversation and recovery instructions injected into the collections agent.",
   calling_window_ist: "Permitted RBI/TRAI outbound calling hours (IST).",
+  policy_setup_type: "Whether this policy is a Deterministic Policy (rules/slabs) or a Support Policy (agent instructions).",
+  applies_to_category: "Catalogue category this Support Policy governs (Request, Complaint, or Query).",
+  catalogue_code: "Specific request/complaint type governed by this Support Policy, or '*' for the base policy across all items in that category.",
+  agent_instructions: "Plain-English instructions the agent refers to while interacting with the customer and logging this request.",
+  allow_all_complaints: "When enabled, the Complaint Agent accepts and logs any type of customer complaint into the system.",
+  require_policy_lookup: "Whether the Query Agent must perform a policy lookup before answering queries (disabled by default).",
 };
 
 function describePolicyParam(key) {
@@ -3000,56 +3130,97 @@ function formatPolicyParam(key, val) {
 }
 
 function policyProgramSearchCard(selectedProg, policyCount) {
-  const curLabel = selectedProg ? `${selectedProg.program_name} (#${selectedProg.number || "—"})` : "";
+  const curLabel = selectedProg ? `${selectedProg.program_name} (#${selectedProg.number || "—"})` : "All Programs";
+  const setupFilter = state.policyFilterSetup || "";
+  const catFilter = state.policyFilterCategory || "";
+  const categories = [
+    "FEE", "WAIVER", "SERVICE_REQUEST", "SUPPORT", "CAMPAIGN",
+    "LOAN", "FORECLOSURE", "CANCELLATION", "BILL", "BILLING_CYCLE",
+    "DELINQUENCY", "LIMIT", "REPAYMENT",
+  ];
   return `
     <div class="card" style="margin-bottom:16px">
       <div class="card-head">
         <div>
-          <h2>Program</h2>
-          <p class="hint">Type a program name, code, or 14-digit Program ID to switch programs instantly.</p>
+          <h2>Policy Filters</h2>
+          <p class="hint">Filter by Program, Policy Setup Type (Deterministic vs. Support), and Policy Category.</p>
         </div>
         <span class="muted mono">${policyCount} policies</span>
       </div>
-      <div class="dropdown" style="display:block;width:100%">
-        <input id="policy-program-search" class="search-input" type="search"
-          value="${esc(curLabel)}" style="width:100%"
-          placeholder="Search program by name, code, or #Program ID…" autocomplete="off" />
-        <div id="policy-program-results" class="dropdown-menu" style="left:0;right:0;width:100%;max-height:260px;overflow:auto" hidden></div>
+      <div class="grid grid-3" style="gap:12px">
+        <div class="field">
+          <label>Program</label>
+          <div class="dropdown" style="display:block;width:100%">
+            <input id="policy-program-search" class="search-input" type="search"
+              value="${esc(curLabel)}" style="width:100%"
+              placeholder="Search program by name, code, or #Program ID…" autocomplete="off" />
+            <div id="policy-program-results" class="dropdown-menu" style="left:0;right:0;width:100%;max-height:260px;overflow:auto" hidden></div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Policy Setup Type</label>
+          <select id="policy-filter-setup">
+            <option value="" ${!setupFilter ? "selected" : ""}>All Policy Types</option>
+            <option value="DETERMINISTIC" ${setupFilter === "DETERMINISTIC" ? "selected" : ""}>Deterministic Policy</option>
+            <option value="NON_DETERMINISTIC" ${setupFilter === "NON_DETERMINISTIC" || setupFilter === "SUPPORT" ? "selected" : ""}>Non-Deterministic Policy</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Policy Category</label>
+          <select id="policy-filter-category">
+            <option value="" ${!catFilter ? "selected" : ""}>All Categories</option>
+            ${categories.map((c) => `<option value="${c}" ${catFilter === c ? "selected" : ""}>${esc(humanize(c))}</option>`).join("")}
+          </select>
+        </div>
       </div>
-      ${selectedProg ? `<div class="hint" style="margin-top:10px">
-        Active: <strong>${esc(selectedProg.program_name)}</strong> · #${esc(String(selectedProg.number || "—"))}
-        · ${esc(selectedProg.programme_code || "")} · ${selectedProg.interest_free_days ?? 0} interest-free days · GST ${((selectedProg.gst_bp || 0) / 100).toFixed(2)}%</div>` : ""}
+      ${selectedProg ? `<div class="hint" style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span>Active: <strong>${esc(selectedProg.program_name)}</strong> · #${esc(String(selectedProg.number || "—"))}
+        · ${esc(selectedProg.programme_code || "")} · ${selectedProg.interest_free_days ?? 0} interest-free days · GST ${((selectedProg.gst_bp || 0) / 100).toFixed(2)}%</span>
+        <button class="btn btn-secondary btn-sm" type="button" data-policy-program="">Show All Programs</button>
+      </div>` : `<div class="hint" style="margin-top:10px">Showing policies across <strong>All Programs</strong>.</div>`}
     </div>`;
 }
 
 async function renderPolicies() {
   const body = $("#policies-body");
   if (!body) return;
-  const programs = await api(`${CMS}/programs`).catch(() => ({ items: [] }));
-  state.programs = programs.items || [];
-  const selected = state.policyProgram || state.programs[0]?.program_id;
-  state.policyProgram = selected;
-  if (!selected) { body.innerHTML = `<div class="card"><p class="hint">No programs seeded.</p></div>`; return; }
-
-  const [data, program] = await Promise.all([
-    api(`${CMS}/programs/${encodeURIComponent(selected)}/policies`).catch(() => ({ items: [] })),
-    api(`${CMS}/programs/${encodeURIComponent(selected)}`).catch(() => ({})),
+  const [programs, catResp] = await Promise.all([
+    api(`${CMS}/programs`).catch(() => ({ items: [] })),
+    api(`${CMS}/catalogue`).catch(() => ({ items: [] })),
   ]);
+  state.programs = programs.items || [];
+  const catalogueItems = catResp.items || [];
+  if (state.policyProgram === undefined) {
+    state.policyProgram = state.programs[0]?.program_id || "";
+  }
+  const selected = state.policyProgram || "";
+
+  const qs = new URLSearchParams();
+  if (selected) qs.set("program_id", selected);
+  if (state.policyFilterSetup) qs.set("policy_setup_type", state.policyFilterSetup);
+  if (state.policyFilterCategory) qs.set("category", state.policyFilterCategory);
+
+  const data = await api(`${CMS}/policies?${qs.toString()}`).catch(() => ({ items: [] }));
   state.policies = data.items || [];
-  const selectedProgObj = program?.program || state.programs.find((p) => p.program_id === selected);
+  const selectedProgObj = selected ? state.programs.find((p) => p.program_id === selected) : null;
   const statusTone = (s) => (s === "ACTIVE" ? "ok" : s === "DRAFT" ? "warn" : "plain");
+  const canMakePolicy = typeof canFeature === "function" ? canFeature("policies", "create_policy") : true;
+  const canCheckPolicy = typeof canFeature === "function" ? canFeature("policies", "activate_policy") : true;
 
   // Policy Detail view
   if (state.selectedPolicyId) {
     const pol = state.policies.find((x) => x.policy_id === state.selectedPolicyId);
     if (pol) {
       const ruleEntries = Object.entries(pol.rules || {});
+      const setupType = pol.policy_setup_type || (pol.policy_category === "SUPPORT" ? "SUPPORT" : "DETERMINISTIC");
       body.innerHTML = `
         ${policyProgramSearchCard(selectedProgObj, state.policies.length)}
         <div class="ops-bar" style="margin-bottom:14px">
           <button class="btn btn-secondary btn-sm" type="button" data-policy-back="1">&#8592; Back to Policies</button>
           <div class="btn-row">
+            ${badge(setupType === "SUPPORT" ? "SUPPORT POLICY" : "DETERMINISTIC POLICY", setupType === "SUPPORT" ? "info" : "plain")}
             ${badge(pol.status, statusTone(pol.status))}
+            ${canMakePolicy ? `<button class="btn btn-secondary btn-sm" type="button" data-policy-copy="${esc(pol.policy_id)}">Copy as New Policy</button>` : ""}
             ${pol.status === "DRAFT" ? `<button class="btn btn-sm" data-activate-policy="${esc(pol.policy_id)}">Activate Policy</button>` : ""}
           </div>
         </div>
@@ -3063,20 +3234,22 @@ async function renderPolicies() {
           </div>
           <div class="grid grid-4" style="margin-top:8px">
             <div class="kv"><span class="k">Policy Code</span><span class="v mono">${esc(humanize(pol.policy_code))}</span></div>
+            <div class="kv"><span class="k">Setup Type</span><span class="v">${esc(humanize(setupType))}</span></div>
             <div class="kv"><span class="k">Category</span><span class="v">${esc(humanize(pol.policy_category))}</span></div>
+            <div class="kv"><span class="k">Program</span><span class="v">${esc(pol.program_name || selectedProgObj?.program_name || "—")}</span></div>
             <div class="kv"><span class="k">Version</span><span class="v mono">v${pol.version}</span></div>
             <div class="kv"><span class="k">Status</span><span class="v">${esc(humanize(pol.status))}</span></div>
             <div class="kv"><span class="k">Effective From</span><span class="v">${pol.effective_from ? shortDate(pol.effective_from) : "—"}</span></div>
             <div class="kv"><span class="k">Effective To</span><span class="v">${pol.effective_to ? shortDate(pol.effective_to) : "Open-ended"}</span></div>
-            <div class="kv"><span class="k">Created By</span><span class="v mono">${esc(pol.created_by || "system")}</span></div>
-            <div class="kv"><span class="k">Approved By</span><span class="v mono">${esc(pol.approved_by || "—")}</span></div>
           </div>
         </div>
         <div class="card" style="margin-bottom:16px">
           <div class="card-head">
             <div>
-              <h2>Policy Parameters &amp; Rules</h2>
-              <p class="hint">Parametric breakdown of each rule value and its operational effect.</p>
+              <h2>${setupType === "SUPPORT" ? "Support Policy Instructions" : "Policy Parameters & Rules"}</h2>
+              <p class="hint">${setupType === "SUPPORT"
+                ? "Plain-English guidance referenced by the agent while handling this request or complaint."
+                : "Parametric breakdown of each rule value and its operational effect."}</p>
             </div>
             <span class="muted mono">${ruleEntries.length} parameters</span>
           </div>
@@ -3088,7 +3261,7 @@ async function renderPolicies() {
                   <span class="muted mono" style="font-size:11px">${esc(k)}</span>
                 </div>
                 <div class="hint" style="margin:2px 0 8px">${esc(describePolicyParam(k))}</div>
-                <div class="v">${formatPolicyParam(k, v)}</div>
+                <div class="v">${k === "agent_instructions" ? `<div style="white-space:pre-wrap;line-height:1.55">${esc(String(v))}</div>` : formatPolicyParam(k, v)}</div>
               </div>`).join("")}
           </div>` : `<p class="hint">No rule parameters configured.</p>`}
         </div>
@@ -3100,47 +3273,266 @@ async function renderPolicies() {
     }
   }
 
+  // Dedicated New Policy Form Screen
+  if (state.creatingPolicy) {
+    const draft = state.policyCopyDraft || null;
+    const createSetup = (state.policyCreateSetup === "SUPPORT" || state.policyCreateSetup === "NON_DETERMINISTIC")
+      ? "NON_DETERMINISTIC"
+      : "DETERMINISTIC";
+    const createTargetProg = state.policyCreateProgram || selected || state.programs[0]?.program_id || "";
+    const [detData, allPolData] = await Promise.all([
+      createTargetProg
+        ? api(`${CMS}/programs/${encodeURIComponent(createTargetProg)}/policies?policy_setup_type=DETERMINISTIC`).catch(() => ({ items: [] }))
+        : Promise.resolve({ items: [] }),
+      api(`${CMS}/policies`).catch(() => ({ items: [] })),
+    ]);
+    state.allPoliciesCatalog = allPolData.items || [];
+    const allowedDetCats = ["FEE", "LOAN", "BILL", "BILLING_CYCLE"];
+    const detInstances = (detData.items || []).filter((dp) => allowedDetCats.includes(dp.policy_category));
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const draftRules = draft?.rules || {};
+
+    // Non-deterministic subtype: SUPPORT | COMPLAINTS | QUERIES
+    const rawApplies = (state.policyCreateApplies || draftRules.applies_to_category || "SUPPORT").toUpperCase();
+    const normApplies = (rawApplies === "REQUEST" || rawApplies === "SUPPORT")
+      ? "SUPPORT"
+      : ((rawApplies === "COMPLAINT" || rawApplies === "COMPLAINTS") ? "COMPLAINTS" : "QUERIES");
+    const catFilterKey = normApplies === "SUPPORT" ? "REQUEST" : (normApplies === "COMPLAINTS" ? "COMPLAINT" : "QUERY");
+    const filteredCatalogue = catalogueItems.filter((e) => (e.category || "").toUpperCase() === catFilterKey);
+
+    const issueOpts = normApplies === "QUERIES"
+      ? [
+          { code: "*", label: "* — All Queries (Direct API Fetch)" },
+          ...filteredCatalogue.map((e) => ({ code: e.code, label: `${e.name} (${e.code})` })),
+        ]
+      : filteredCatalogue.map((e) => ({ code: e.code, label: `${e.name} (${e.code})` }));
+
+    const validIssueCodes = new Set(issueOpts.map((o) => o.code));
+    const draftCatCode = validIssueCodes.has(draftRules.catalogue_code)
+      ? draftRules.catalogue_code
+      : (issueOpts[0]?.code || "");
+    const draftDetId = draftRules.tagged_deterministic_policy_id
+      || detInstances.find((d) => d.policy_code === draftRules.tagged_deterministic_policy_code)?.policy_id
+      || detInstances[0]?.policy_id
+      || "";
+    const draftInstr = draftRules.agent_instructions
+      || (normApplies === "QUERIES"
+        ? "Answer the customer's query directly by fetching authoritative data from the underlying Core CMS Query APIs. No deterministic policy approval is required."
+        : `When handling this ${normApplies === "COMPLAINTS" ? "complaint" : "support request"}, verify the customer's account details, refer to the tagged deterministic policy instance, and clearly share the logged Service Request ID.`);
+
+    // Deterministic category (strictly FEE, LOAN, BILL, BILLING_CYCLE)
+    const detCat = allowedDetCats.includes(state.policyCreateDetCat)
+      ? state.policyCreateDetCat
+      : (allowedDetCats.includes(draft?.policy_category) ? draft.policy_category : "FEE");
+    const feeMethod = state.policyCreateFeeMethod || draftRules.fee_method || "FLAT";
+    const feeTypes = [
+      "CONVENIENCE_FEE", "LATE_PAYMENT_CHARGE", "ANNUAL_MEMBERSHIP_FEE",
+      "JOINING_FEE", "FOREIGN_CURRENCY_MARKUP", "FINANCIAL_CHARGE",
+      "CARD_REPLACEMENT_FEE", "LOAN_PROCESSING_FEE", "LOAN_FORECLOSURE_FEE",
+      "LOAN_CANCELLATION_FEE",
+    ];
+    const draftPolicyCode = draft?.policy_code
+      || (detCat === "FEE" ? "CONVENIENCE_FEE" : (detCat === "LOAN" ? "LOAN_STANDARD" : (detCat === "BILL" ? "BILL_MINIMUM_DUE" : "BILLING_CYCLE")));
+    const draftPolicyName = draft?.policy_name
+      || (createSetup === "NON_DETERMINISTIC"
+        ? `${humanize(normApplies)} Policy: ${draftCatCode === "*" ? "All Queries" : humanize(draftCatCode)}`
+        : `${humanize(detCat)} Policy`);
+    const draftEffFrom = draft?.effective_from || todayIso;
+
+    // Extract fixed parameter defaults from draftRules
+    const md = draftRules.minimum_due || {};
+    const slabs = Array.isArray(draftRules.slabs) ? draftRules.slabs : [
+      { upto_paise: 500000, amount_paise: 10000 },
+      { upto_paise: 2000000, amount_paise: 35000 },
+      { upto_paise: null, amount_paise: 75000 },
+    ];
+    const firstCycleDay = Array.isArray(draftRules.cycle_dates) && draftRules.cycle_dates[0]
+      ? Number(String(draftRules.cycle_dates[0]).split("-")[2] || 5)
+      : 5;
+
+    let detParamFieldsHtml = "";
+    if (detCat === "FEE") {
+      detParamFieldsHtml = `
+        <div class="field"><label>Fee Type</label>
+          <select name="fee_type">${feeTypes.map((ft) => `<option value="${ft}" ${(draftRules.fee_type || "CONVENIENCE_FEE") === ft ? "selected" : ""}>${esc(humanize(ft))}</option>`).join("")}</select></div>
+        <div class="field"><label>Fee Computation Method</label>
+          <select id="policy-create-fee-method" name="fee_method">
+            <option value="FLAT" ${feeMethod === "FLAT" ? "selected" : ""}>Flat Amount</option>
+            <option value="PERCENTAGE" ${feeMethod === "PERCENTAGE" ? "selected" : ""}>Percentage Rate</option>
+            <option value="SLAB" ${feeMethod === "SLAB" ? "selected" : ""}>Tiered Slabs</option>
+          </select></div>
+        <div class="field"><label>Accounting Class</label>
+          <select name="fee_class">
+            <option value="FEE" ${(draftRules.fee_class || "FEE") === "FEE" ? "selected" : ""}>Fee</option>
+            <option value="CHARGE" ${draftRules.fee_class === "CHARGE" ? "selected" : ""}>Charge</option>
+          </select></div>
+        <div class="field"><label>GST Rate (%)</label>
+          <input name="gst_pct" type="number" step="0.01" min="0" value="${((draftRules.gst_bp ?? 1800) / 100).toFixed(2)}" /></div>
+        ${feeMethod === "FLAT" ? `
+          <div class="field"><label>Flat Fee Amount (INR)</label>
+            <input name="flat_amount_inr" type="number" step="0.01" min="1" required value="${((draftRules.flat_amount_paise ?? 25000) / 100).toFixed(2)}" /></div>
+        ` : feeMethod === "PERCENTAGE" ? `
+          <div class="field"><label>Percentage Rate (%)</label>
+            <input name="percentage_pct" type="number" step="0.01" min="0.01" required value="${((draftRules.percentage_bp ?? 200) / 100).toFixed(2)}" /></div>
+          <div class="field"><label>Max Cap (INR, optional)</label>
+            <input name="cap_inr" type="number" step="0.01" min="0" value="${draftRules.cap_paise ? (draftRules.cap_paise / 100).toFixed(2) : ""}" /></div>
+        ` : `
+          <div class="field"><label>Slab 1 Up To (INR)</label><input name="slab1_upto_inr" type="number" step="1" value="${((slabs[0]?.upto_paise ?? 500000) / 100).toFixed(0)}" /></div>
+          <div class="field"><label>Slab 1 Fee (INR)</label><input name="slab1_amt_inr" type="number" step="1" value="${((slabs[0]?.amount_paise ?? 10000) / 100).toFixed(0)}" /></div>
+          <div class="field"><label>Slab 2 Up To (INR)</label><input name="slab2_upto_inr" type="number" step="1" value="${((slabs[1]?.upto_paise ?? 2000000) / 100).toFixed(0)}" /></div>
+          <div class="field"><label>Slab 2 Fee (INR)</label><input name="slab2_amt_inr" type="number" step="1" value="${((slabs[1]?.amount_paise ?? 35000) / 100).toFixed(0)}" /></div>
+          <div class="field"><label>Above Slab 2 Fee (INR)</label><input name="slab3_amt_inr" type="number" step="1" value="${((slabs[2]?.amount_paise ?? 75000) / 100).toFixed(0)}" /></div>
+        `}`;
+    } else if (detCat === "LOAN") {
+      detParamFieldsHtml = `
+        <div class="field"><label>Annual ROI (%)</label><input name="roi_pct" type="number" step="0.01" min="0.01" required value="${((draftRules.roi_bp ?? 1800) / 100).toFixed(2)}" /></div>
+        <div class="field"><label>Day Count Convention</label>
+          <select name="day_count">${["ACTUAL_365", "THIRTY_360", "ACTUAL_360", "ACTUAL_ACTUAL"].map((dc) =>
+            `<option value="${dc}" ${(draftRules.day_count || "ACTUAL_365") === dc ? "selected" : ""}>${esc(humanize(dc))}</option>`).join("")}</select></div>
+        <div class="field"><label>Min Tenure (Months)</label><input name="min_tenure_months" type="number" min="1" max="120" required value="${draftRules.min_tenure_months ?? 3}" /></div>
+        <div class="field"><label>Max Tenure (Months)</label><input name="max_tenure_months" type="number" min="1" max="120" required value="${draftRules.max_tenure_months ?? 36}" /></div>
+        <div class="field"><label>Min Loan Amount (INR)</label><input name="min_amount_inr" type="number" step="1" min="1" required value="${((draftRules.min_amount_paise ?? 100000) / 100).toFixed(0)}" /></div>
+        <div class="field"><label>Max Loan Amount (INR)</label><input name="max_amount_inr" type="number" step="1" min="1" required value="${((draftRules.max_amount_paise ?? 50000000) / 100).toFixed(0)}" /></div>
+        <div class="field"><label>Foreclosable</label>
+          <select name="foreclosable">
+            <option value="true" ${draftRules.foreclosable !== false ? "selected" : ""}>Enabled</option>
+            <option value="false" ${draftRules.foreclosable === false ? "selected" : ""}>Disabled</option>
+          </select></div>
+        <div class="field"><label>Cancellable</label>
+          <select name="cancellable">
+            <option value="true" ${draftRules.cancellable !== false ? "selected" : ""}>Enabled</option>
+            <option value="false" ${draftRules.cancellable === false ? "selected" : ""}>Disabled</option>
+          </select></div>`;
+    } else if (detCat === "BILL") {
+      detParamFieldsHtml = `
+        <div class="field"><label>Minimum Amount Due (% of TAD)</label><input name="mad_pct" type="number" step="0.01" min="0.01" max="100" required value="${((md.percentage_bp ?? 500) / 100).toFixed(2)}" /></div>
+        <div class="field"><label>Minimum Due Floor (INR)</label><input name="mad_floor_inr" type="number" step="1" min="0" required value="${((md.floor_paise ?? 20000) / 100).toFixed(0)}" /></div>
+        <div class="field"><label>Max MAD Cap (% of TAD)</label><input name="mad_max_pct" type="number" step="0.01" min="1" max="100" required value="${((md.max_percentage_of_tad_bp ?? 10000) / 100).toFixed(2)}" /></div>`;
+    } else {
+      detParamFieldsHtml = `
+        <div class="field"><label>Statement Cycle Day of Month (1–28)</label><input name="cycle_day" type="number" min="1" max="28" required value="${firstCycleDay}" /></div>
+        <div class="field"><label>Calendar Months Back</label><input name="months_back" type="number" min="1" max="24" required value="12" /></div>
+        <div class="field"><label>Calendar Months Forward</label><input name="months_forward" type="number" min="1" max="24" required value="12" /></div>`;
+    }
+
+    body.innerHTML = `
+      <div class="ops-bar" style="margin-bottom:14px">
+        <button class="btn btn-secondary btn-sm" type="button" data-policy-create-cancel="1">&#8592; Back to Policies</button>
+        <span class="muted">Maker Step · Saved as DRAFT until Checker activates</span>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>${draft?.source_id ? "Create New Policy (Copied)" : "Create New Policy"}</h2>
+            <p class="hint"><strong>Deterministic</strong> policies configure fixed Fee, Loan, Bill, or Billing Cycle parameters. <strong>Non-Deterministic</strong> policies configure Support, Complaints (tagged to a deterministic policy instance), or Queries (direct API fetch).</p>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:16px">
+          <label>Copy from an Existing Policy (Optional — search any policy across programs)</label>
+          <select id="policy-copy-from">
+            <option value="">Start from scratch…</option>
+            ${state.allPoliciesCatalog.map((ap) => {
+              const st = ap.policy_category === "SUPPORT" ? "NON-DETERMINISTIC" : "DETERMINISTIC";
+              return `<option value="${esc(ap.policy_id)}" ${draft?.source_id === ap.policy_id ? "selected" : ""}>${esc(ap.policy_name || humanize(ap.policy_code))} · ${esc(ap.program_name || "")} (${esc(st)} / ${esc(humanize(ap.policy_category))})</option>`;
+            }).join("")}
+          </select>
+        </div>
+        <form data-form="policy-create" class="form-grid">
+          <div class="field"><label>Policy Setup Type</label>
+            <select id="policy-create-setup-type" name="policy_setup_type">
+              <option value="DETERMINISTIC" ${createSetup === "DETERMINISTIC" ? "selected" : ""}>Deterministic Policy (Fee / Loan / Bill / Billing Cycle)</option>
+              <option value="NON_DETERMINISTIC" ${createSetup === "NON_DETERMINISTIC" ? "selected" : ""}>Non-Deterministic Policy (Support / Complaints / Queries)</option>
+            </select></div>
+          <div class="field"><label>Program</label>
+            <select id="policy-create-program" name="program_id" required>
+              ${state.programs.map((pr) => `<option value="${esc(pr.program_id)}" ${pr.program_id === createTargetProg ? "selected" : ""}>${esc(pr.program_name)} (${esc(pr.programme_code)})</option>`).join("")}
+            </select></div>
+          ${createSetup === "NON_DETERMINISTIC" ? `
+            <div class="field"><label>Non-Deterministic Category</label>
+              <select id="policy-create-applies" name="applies_to_category" required>
+                <option value="SUPPORT" ${normApplies === "SUPPORT" ? "selected" : ""}>Support (Service Requests)</option>
+                <option value="COMPLAINTS" ${normApplies === "COMPLAINTS" ? "selected" : ""}>Complaints</option>
+                <option value="QUERIES" ${normApplies === "QUERIES" ? "selected" : ""}>Queries (Direct API Fetch)</option>
+              </select></div>
+            <div class="field"><label>${normApplies === "QUERIES" ? "Query Type" : `Exact ${normApplies === "COMPLAINTS" ? "Complaint" : "Support"} Issue Type`}</label>
+              <select name="catalogue_code" required>
+                ${issueOpts.map((o) => `<option value="${esc(o.code)}" ${o.code === draftCatCode ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
+              </select></div>
+            ${normApplies !== "QUERIES" ? `
+              <div class="field full"><label>Tagged Deterministic Policy Instance (Required for ${esc(humanize(normApplies))})</label>
+                <select name="tagged_deterministic_policy_id" required>
+                  ${detInstances.map((dp) => `<option value="${esc(dp.policy_id)}" ${dp.policy_id === draftDetId ? "selected" : ""}>#${esc(String(dp.number || "—"))} · ${esc(dp.policy_name || humanize(dp.policy_code))} (${esc(humanize(dp.policy_category))} · v${dp.version} · ${esc(dp.status)})</option>`).join("") || `<option value="">No Fee / Loan / Bill / Billing Cycle policies on this program yet</option>`}
+                </select></div>
+            ` : `<div class="field full"><div class="hint" style="padding:10px 12px;background:var(--paper);border:1px solid var(--line);border-radius:8px">
+                <strong>Direct API Fetch:</strong> Query policies answer customer questions straightforwardly by fetching data from the underlying Core CMS Query APIs — no deterministic policy instance tag is required.
+              </div></div>`}
+            <div class="field"><label>Policy Name</label><input name="policy_name" required value="${esc(draftPolicyName)}" /></div>
+            <div class="field"><label>Effective from</label><input name="effective_from" type="date" value="${esc(draftEffFrom)}" /></div>
+            <div class="field full"><label>Agent Instructions (Plain English)</label>
+              <textarea name="agent_instructions" rows="5" required>${esc(draftInstr)}</textarea></div>
+          ` : `
+            <div class="field"><label>Deterministic Policy Type</label>
+              <select id="policy-create-det-cat" name="policy_category" required>
+                <option value="FEE" ${detCat === "FEE" ? "selected" : ""}>Fee</option>
+                <option value="LOAN" ${detCat === "LOAN" ? "selected" : ""}>Loan</option>
+                <option value="BILL" ${detCat === "BILL" ? "selected" : ""}>Bill</option>
+                <option value="BILLING_CYCLE" ${detCat === "BILLING_CYCLE" ? "selected" : ""}>Billing Cycle</option>
+              </select></div>
+            <div class="field"><label>Policy Code</label><input name="policy_code" required value="${esc(draftPolicyCode)}" /></div>
+            <div class="field"><label>Policy Name</label><input name="policy_name" required value="${esc(draftPolicyName)}" /></div>
+            <div class="field"><label>Effective from</label><input name="effective_from" type="date" value="${esc(draftEffFrom)}" /></div>
+            ${detParamFieldsHtml}
+          `}
+          <div class="full btn-row">
+            <button class="btn" type="submit">Draft New Policy Version</button>
+            <button class="btn btn-secondary" type="button" data-policy-create-cancel="1">Cancel</button>
+          </div>
+        </form>
+      </div>`;
+    if (typeof renderCrumbs === "function") renderCrumbs();
+    if (typeof window.upgradeDlsSelects === "function") window.upgradeDlsSelects(body);
+    return;
+  }
+
   body.innerHTML = `
     ${policyProgramSearchCard(selectedProgObj, state.policies.length)}
 
     <div class="card">
-      <div class="card-head"><h2>Attached policies</h2>
-        <span class="muted">Click any policy row to view full parametric details · Values are immutable once attached</span></div>
+      <div class="card-head">
+        <div>
+          <h2>Policies</h2>
+          <span class="muted">Click any policy row to view details · Values are immutable once attached</span>
+        </div>
+        ${canMakePolicy ? `<button class="btn btn-sm" type="button" data-policy-create-open="1">+ New Policy</button>` : ""}
+      </div>
       <div class="table-wrap"><table class="data">
-        <thead><tr><th>Policy ID</th><th>Policy</th><th>Category</th><th class="num">Version</th>
-          <th>Status</th><th>Values</th><th></th></tr></thead>
-        <tbody>${state.policies.map((p) => `<tr class="row-link" data-policy-open="${esc(p.policy_id)}">
-          <td class="mono">#${esc(String(p.number || "—"))}</td>
-          <td class="strong" style="color:var(--brand)">${esc(p.policy_name || humanize(p.policy_code))}
-            <div class="muted" style="font-size:11px">${esc(humanize(p.policy_code))} · from ${esc(p.effective_from || "—")}</div></td>
-          <td>${esc(humanize(p.policy_category))}</td>
-          <td class="num mono">v${p.version}</td>
-          <td>${badge(p.status, statusTone(p.status))}</td>
-          <td><code class="rules" title="${esc(JSON.stringify(p.rules))}">${esc(compactRules(p.rules))}</code></td>
-          <td>${p.status === "DRAFT"
-            ? `<button class="btn btn-secondary btn-sm" data-activate-policy="${esc(p.policy_id)}">Activate</button>`
-            : ""}</td></tr>`).join("")
-          || `<tr><td colspan="7" class="muted">No policies attached.</td></tr>`}</tbody>
+        <thead><tr><th>Policy ID</th><th>Policy</th><th>Program</th><th>Setup Type</th><th>Category</th><th class="num">Version</th>
+          <th>Status</th><th>Summary / Tagged Policy</th><th></th></tr></thead>
+        <tbody>${state.policies.map((p) => {
+          const st = p.policy_setup_type || (p.policy_category === "SUPPORT" ? "SUPPORT" : "DETERMINISTIC");
+          const preview = st === "SUPPORT"
+            ? `[${p.rules?.applies_to_category || "REQUEST"} · Det: ${p.rules?.tagged_deterministic_policy_code || "—"}] ${p.rules?.agent_instructions || ""}`
+            : compactRules(p.rules);
+          return `<tr class="row-link" data-policy-open="${esc(p.policy_id)}">
+            <td class="mono">#${esc(String(p.number || "—"))}</td>
+            <td class="strong" style="color:var(--brand)">${esc(p.policy_name || humanize(p.policy_code))}
+              <div class="muted" style="font-size:11px">${esc(humanize(p.policy_code))} · from ${esc(p.effective_from || "—")}</div></td>
+            <td>${esc(p.program_name || "—")}</td>
+            <td>${badge(st === "SUPPORT" ? "SUPPORT" : "DETERMINISTIC", st === "SUPPORT" ? "info" : "plain")}</td>
+            <td>${esc(humanize(p.policy_category))}</td>
+            <td class="num mono">v${p.version}</td>
+            <td>${badge(p.status, statusTone(p.status))}</td>
+            <td style="max-width:280px"><code class="rules" title="${esc(preview)}">${esc(preview.slice(0, 95))}${preview.length > 95 ? "…" : ""}</code></td>
+            <td><div class="btn-row">
+              ${canMakePolicy ? `<button class="btn btn-quiet btn-sm" type="button" data-policy-copy="${esc(p.policy_id)}">Copy</button>` : ""}
+              ${p.status === "DRAFT" && canCheckPolicy
+                ? `<button class="btn btn-secondary btn-sm" data-activate-policy="${esc(p.policy_id)}">Approve &amp; Activate</button>`
+                : ""}
+            </div></td></tr>`;
+        }).join("") || `<tr><td colspan="9" class="muted">No policies match the selected filters.</td></tr>`}</tbody>
       </table></div>
-    </div>
-
-    <div class="card" style="margin-top:16px">
-      <div class="card-head"><h2>New policy version</h2>
-        <span class="muted">Creates a fresh row attached to this program; the existing one is untouched</span></div>
-      <form data-form="policy-create" class="form-grid">
-        <div class="field"><label>Code</label><input name="policy_code" required
-          placeholder="LOAN_STANDARD" /></div>
-        <div class="field"><label>Category</label>
-          <select name="policy_category">${["FEE", "WAIVER", "SERVICE_REQUEST", "CAMPAIGN", "LOAN", "FORECLOSURE", "CANCELLATION",
-            "BILL", "BILLING_CYCLE", "DELINQUENCY", "LIMIT", "REPAYMENT"].map((c) =>
-            `<option value="${c}">${esc(humanize(c))}</option>`).join("")}</select></div>
-        <div class="field"><label>Name</label><input name="policy_name" required value="" /></div>
-        <div class="field"><label>Effective from</label><input name="effective_from" type="date" /></div>
-        <div class="field full"><label>Rules (JSON)</label>
-          <textarea name="rules" rows="6" required>{}</textarea></div>
-        <div class="full"><button class="btn" type="submit">Attach new version</button></div>
-      </form>
     </div>`;
+  if (typeof renderCrumbs === "function") renderCrumbs();
 }
 
 async function openBlockModal(level, mode) {
@@ -3178,7 +3570,7 @@ async function renderAgents() {
   if (!body) return;
   const [data, accData, campData, catData] = await Promise.all([
     api(`${CMS}/unhold/agents`).catch(() => ({ items: [] })),
-    api(`${CMS}/accounts?limit=50`).catch(() => ({ items: [] })),
+    api(`${CMS}/admin/accounts`).catch(() => ({ items: [] })),
     api(`${CMS}/unhold/campaigns/tasks?limit=50`).catch(() => ({ items: [] })),
     api(`${CMS}/catalogue?category=REQUEST`).catch(() => ({ items: [] })),
   ]);
@@ -3236,6 +3628,8 @@ async function renderAgents() {
           <option value="INBOUND">Inbound Support Coordinator (Queries / Requests / Disputes)</option>
           <option value="PRE_DUE_REMINDER">Outbound: Pre-Due Payment Reminder</option>
           <option value="COLLECTIONS_OTS">Outbound: Delinquency Collections &amp; OTS</option>
+          <option value="SURPLUS_REFUND">Outbound: Surplus refund bank details</option>
+          <option value="DISPUTE_FORM">Outbound: Dispute form</option>
         </select>
       </div>
       <div class="field full"><label>Customer Message</label>
@@ -3248,27 +3642,33 @@ async function renderAgents() {
     <div id="adk-chat-output" style="margin-top:14px"></div>
   </div>
 
-  <div class="card" style="margin-top:16px">
+  <div class="card" style="margin-top:16px" id="outbound-queue">
     <div class="card-head">
       <div>
-        <h2>Outbound Campaigns Queue (Pre-Due &amp; Delinquency / OTS)</h2>
-        <p class="hint">Generated from program-scoped CAMPAIGN policies (days before due date &amp; delinquency bucket balances).</p>
+        <h2>Outbound calls</h2>
+        <p class="hint">Queued from CAMPAIGN policies: pre-due reminders, collections &amp; OTS, surplus unused past its ageing threshold (bank details), and new disputes (dispute form).</p>
       </div>
-      <button class="btn btn-sm" type="button" data-run-outbound-campaigns="1">Run Outbound Campaigns</button>
+      <button class="btn btn-sm" type="button" data-run-outbound-campaigns="1">Scan &amp; queue calls</button>
     </div>
+    <div class="tabs" role="tablist" style="margin-bottom:8px">${[["", "All"], ["SURPLUS_REFUND", "Surplus refund"], ["DISPUTE_FORM", "Dispute form"], ["COLLECTIONS_OTS", "Collections"], ["PRE_DUE_REMINDER", "Pre-due"]].map(([k, l]) => `<button class="tab ${(state.outboundFilter || "") === k ? "is-active" : ""}" role="tab" aria-selected="${(state.outboundFilter || "") === k}" data-outbound-filter="${k}">${l} <span class="muted">${k ? tasks.filter((t) => t.campaign_type === k).length : tasks.length}</span></button>`).join("")}</div>
     <div class="table-wrap"><table class="data">
-      <thead><tr><th>Customer</th><th>Campaign</th><th>Bucket / DPD</th><th class="num">Amount Due</th><th>OTS Eligible</th><th>Status</th><th>Trigger / Outcome</th><th></th></tr></thead>
-      <tbody>${tasks.map((t) => `
-        <tr>
-          <td class="strong">${esc(t.customer_name)}<div class="muted" style="font-size:11px">${esc(t.program_name)}</div></td>
-          <td>${badge(t.campaign_type, t.campaign_type === "COLLECTIONS_OTS" ? "warn" : "info")}</td>
-          <td class="mono">${esc(humanize(t.delinquency_bucket || "CURRENT"))} (${t.dpd}d)</td>
+      <thead><tr><th>Customer</th><th>Call</th><th>Why</th><th class="num">Amount</th><th>Status</th><th>Outcome</th><th>Actions</th></tr></thead>
+      <tbody>${tasks.filter((t) => !state.outboundFilter || t.campaign_type === state.outboundFilter).map((t) => {
+        const open = ["QUEUED", "IN_PROGRESS", "NO_ANSWER"].includes(t.status);
+        const tone = { SURPLUS_REFUND: "brand", DISPUTE_FORM: "warn", COLLECTIONS_OTS: "danger", PRE_DUE_REMINDER: "info" }[t.campaign_type] || "plain";
+        const staff = t.campaign_type === "SURPLUS_REFUND" ? `<button class="btn btn-quiet btn-sm" type="button" data-outbound-bank="${esc(t.task_id)}">Enter bank details</button>`
+          : t.campaign_type === "DISPUTE_FORM" ? `<button class="btn btn-quiet btn-sm" type="button" data-outbound-form="${esc(t.reference_id)}">Fill form</button>` : "";
+        return `<tr>
+          <td class="strong"><a href="#/support/${esc(t.account_id)}" data-open-acct="${esc(t.account_id)}">${esc(t.customer_name)}</a><div class="muted" style="font-size:11px">${esc(t.program_name)} · ${esc(t.customer_mobile || "")}</div></td>
+          <td>${badge(humanize(t.campaign_type), tone)}</td>
+          <td style="max-width:280px">${esc(t.trigger_reason)}</td>
           <td class="num mono">${money(t.amount_due_paise)}</td>
-          <td>${badge(t.ots_eligible ? "YES" : "NO", t.ots_eligible ? "ok" : "plain")}</td>
-          <td>${badge(t.status, t.status === "QUEUED" ? "warn" : "ok")}</td>
-          <td style="max-width:260px">${esc(t.outcome_summary || t.trigger_reason)}</td>
-          <td>${t.status === "QUEUED" ? `<button class="btn btn-secondary btn-sm" type="button" data-call-outbound-task="${esc(t.task_id)}">Trigger Call</button>` : ""}</td>
-        </tr>`).join("") || `<tr><td colspan="8" class="muted">No outbound campaign tasks queued yet. Click "Run Outbound Campaigns" to scan bills and delinquency buckets.</td></tr>`}</tbody>
+          <td>${badge(t.status, open ? "warn" : t.status === "DECLINED" ? "plain" : "ok")}${t.attempts ? `<div class="muted" style="font-size:11px">${t.attempts} attempt${t.attempts > 1 ? "s" : ""}</div>` : ""}</td>
+          <td style="max-width:240px">${esc(t.outcome_summary || "—")}${t.service_request_id ? `<div><button class="btn btn-quiet btn-sm" data-go-request="${esc(t.service_request_id)}">Open request</button></div>` : ""}</td>
+          <td><div class="btn-row">${open ? `<button class="btn btn-secondary btn-sm" type="button" data-call-outbound-task="${esc(t.task_id)}">Call now</button>${staff}
+            <button class="btn btn-quiet btn-sm" type="button" data-outbound-noanswer="${esc(t.task_id)}">No answer</button>` : ""}
+            ${t.voice_session_id ? `<button class="btn btn-quiet btn-sm" type="button" data-call-session="${esc(t.voice_session_id)}">Transcript</button>` : ""}</div></td>
+        </tr>`; }).join("") || `<tr><td colspan="7" class="muted">No outbound calls queued. Use "Scan &amp; queue calls" to check bills, delinquency, surplus ageing and open disputes.</td></tr>`}</tbody>
     </table></div>
   </div>
 
@@ -3674,18 +4074,126 @@ document.addEventListener("submit", async (e) => {
     }
     return;
   }
+  if (kind === "program-create") {
+    try {
+      await api(`${CMS}/programs`, {
+        method: "POST",
+        body: {
+          client_id: data.client_id,
+          product_id: data.product_id,
+          programme_code: data.programme_code.trim().toUpperCase(),
+          program_name: data.program_name.trim(),
+          default_bill_type: data.default_bill_type || "STANDARD_MAD_TAD",
+          interest_free_days: Number(data.interest_free_days || 0),
+          grace_days: Number(data.grace_days || 0),
+          gst_bp: Number(data.gst_bp || 1800),
+        },
+      });
+      toast("New program drafted (DRAFT). A Checker must approve and activate it.", "ok");
+      state.creatingProgram = false;
+      renderPrograms();
+    } catch (err) { toast(`${err.code || "ERROR"}: ${err.message}`, "error"); }
+    return;
+  }
   if (kind === "policy-create") {
     try {
-      const rules = JSON.parse(data.rules);
-      await api(`${CMS}/programs/${encodeURIComponent(state.policyProgram)}/policies`, {
+      const targetProg = data.program_id || state.policyProgram;
+      const isNonDet = data.policy_setup_type === "NON_DETERMINISTIC" || data.policy_setup_type === "SUPPORT";
+      let bodyPayload;
+      if (isNonDet) {
+        const applies = (data.applies_to_category || "SUPPORT").toUpperCase();
+        const catCode = (data.catalogue_code || "*").trim();
+        const codeSlug = catCode === "*" ? `SUPPORT_BASE_${applies}` : `SUPPORT_${catCode}`;
+        const rules = {
+          policy_setup_type: "NON_DETERMINISTIC",
+          applies_to_category: applies,
+          catalogue_code: catCode,
+          agent_instructions: data.agent_instructions,
+        };
+        if (applies !== "QUERIES") {
+          rules.tagged_deterministic_policy_id = data.tagged_deterministic_policy_id;
+        } else {
+          rules.require_policy_lookup = false;
+        }
+        bodyPayload = {
+          policy_code: codeSlug,
+          policy_category: "SUPPORT",
+          policy_name: data.policy_name,
+          rules,
+          effective_from: data.effective_from || undefined,
+          description: `Non-deterministic ${applies} policy (${catCode}).`,
+        };
+      } else {
+        const cat = (data.policy_category || "FEE").toUpperCase();
+        let rules = {};
+        if (cat === "FEE") {
+          const method = (data.fee_method || "FLAT").toUpperCase();
+          rules = {
+            fee_type: data.fee_type || "CONVENIENCE_FEE",
+            fee_method: method,
+            fee_class: data.fee_class || "FEE",
+            gst_bp: Math.round(Number(data.gst_pct || 18) * 100),
+          };
+          if (method === "FLAT") {
+            rules.flat_amount_paise = rupeesToPaise(data.flat_amount_inr || 250);
+          } else if (method === "PERCENTAGE") {
+            rules.percentage_bp = Math.round(Number(data.percentage_pct || 2) * 100);
+            if (data.cap_inr) rules.cap_paise = rupeesToPaise(data.cap_inr);
+          } else {
+            rules.slabs = [
+              { upto_paise: rupeesToPaise(data.slab1_upto_inr || 5000), amount_paise: rupeesToPaise(data.slab1_amt_inr || 100) },
+              { upto_paise: rupeesToPaise(data.slab2_upto_inr || 20000), amount_paise: rupeesToPaise(data.slab2_amt_inr || 350) },
+              { upto_paise: null, amount_paise: rupeesToPaise(data.slab3_amt_inr || 750) },
+            ];
+          }
+        } else if (cat === "LOAN") {
+          rules = {
+            roi_bp: Math.round(Number(data.roi_pct || 18) * 100),
+            day_count: data.day_count || "ACTUAL_365",
+            min_tenure_months: Number(data.min_tenure_months || 3),
+            max_tenure_months: Number(data.max_tenure_months || 36),
+            min_amount_paise: rupeesToPaise(data.min_amount_inr || 1000),
+            max_amount_paise: rupeesToPaise(data.max_amount_inr || 500000),
+            foreclosable: data.foreclosable !== "false",
+            cancellable: data.cancellable !== "false",
+          };
+        } else if (cat === "BILL") {
+          rules = {
+            minimum_due: {
+              percentage_bp: Math.round(Number(data.mad_pct || 5) * 100),
+              floor_paise: rupeesToPaise(data.mad_floor_inr || 200),
+              max_percentage_of_tad_bp: Math.round(Number(data.mad_max_pct || 100) * 100),
+            },
+          };
+        } else if (cat === "BILLING_CYCLE") {
+          const day = Math.min(28, Math.max(1, Number(data.cycle_day || 5)));
+          const back = Math.max(1, Number(data.months_back || 12));
+          const fwd = Math.max(1, Number(data.months_forward || 12));
+          const now = new Date();
+          const dates = [];
+          for (let off = -back; off <= fwd; off++) {
+            const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + off, day));
+            dates.push(d.toISOString().slice(0, 10));
+          }
+          rules = { cycle_dates: Array.from(new Set(dates)).sort() };
+        }
+        bodyPayload = {
+          policy_code: data.policy_code.trim().toUpperCase(),
+          policy_category: cat,
+          policy_name: data.policy_name.trim(),
+          rules,
+          effective_from: data.effective_from || undefined,
+        };
+      }
+      await api(`${CMS}/programs/${encodeURIComponent(targetProg)}/policies`, {
         method: "POST",
-        body: { policy_code: data.policy_code, policy_category: data.policy_category,
-                policy_name: data.policy_name, rules,
-                effective_from: data.effective_from || null },
+        body: bodyPayload,
       });
-      toast("New policy version attached as DRAFT.", "ok");
+      toast("New policy version drafted (DRAFT). A Checker must approve and activate it.", "ok");
+      state.creatingPolicy = false;
+      state.policyCopyDraft = null;
       renderPolicies();
-    } catch (err) { toast(`${err.code || "INVALID_JSON"}: ${err.message}`, "error"); }
+    } catch (err) { toast(`${err.code || "ERROR"}: ${err.message}`, "error"); }
     return;
   }
   if (kind === "channel-set") {
@@ -5166,6 +5674,88 @@ async function renderAdmin() {
 
 /* ---------------- new action & admin listeners ---------------- */
 
+document.addEventListener("change", (e) => {
+  if (e.target.id === "policy-filter-setup") {
+    state.policyFilterSetup = e.target.value;
+    state.selectedPolicyId = null;
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-filter-category") {
+    state.policyFilterCategory = e.target.value;
+    state.selectedPolicyId = null;
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-create-det-cat") {
+    state.policyCreateDetCat = e.target.value;
+    if (state.policyCopyDraft) state.policyCopyDraft = null;
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-create-fee-method") {
+    state.policyCreateFeeMethod = e.target.value;
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-create-setup-type") {
+    state.policyCreateSetup = e.target.value;
+    if (state.policyCopyDraft) state.policyCopyDraft = { ...state.policyCopyDraft, source_id: null };
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-create-program") {
+    state.policyCreateProgram = e.target.value;
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-create-applies") {
+    state.policyCreateApplies = e.target.value;
+    if (state.policyCopyDraft) {
+      state.policyCopyDraft = {
+        ...state.policyCopyDraft,
+        rules: { ...(state.policyCopyDraft.rules || {}), applies_to_category: e.target.value, catalogue_code: "*" },
+      };
+    }
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-copy-from") {
+    const pid = e.target.value;
+    if (!pid) {
+      state.policyCopyDraft = null;
+      state.policyCreateApplies = "SUPPORT";
+      renderPolicies();
+      return;
+    }
+    const src = (state.allPoliciesCatalog || state.policies || []).find((x) => x.policy_id === pid);
+    if (src) {
+      const isSup = (src.policy_setup_type === "SUPPORT" || src.policy_setup_type === "NON_DETERMINISTIC" || src.policy_category === "SUPPORT");
+      const rawApplies = String(src.rules?.applies_to_category || "SUPPORT").toUpperCase();
+      const normApplies = (rawApplies === "COMPLAINT" || rawApplies === "COMPLAINTS")
+        ? "COMPLAINTS"
+        : (rawApplies === "QUERY" || rawApplies === "QUERIES")
+          ? "QUERIES"
+          : "SUPPORT";
+      state.policyCreateSetup = isSup ? "NON_DETERMINISTIC" : "DETERMINISTIC";
+      state.policyCreateProgram = src.program_id || state.policyCreateProgram || state.policyProgram;
+      state.policyCreateApplies = normApplies;
+      if (!isSup && ["FEE", "LOAN", "BILL", "BILLING_CYCLE"].includes(src.policy_category)) {
+        state.policyCreateDetCat = src.policy_category;
+      }
+      state.policyCopyDraft = {
+        source_id: src.policy_id,
+        policy_code: `${src.policy_code}_COPY`,
+        policy_category: src.policy_category,
+        policy_name: `Copy of ${src.policy_name || humanize(src.policy_code)}`,
+        rules: src.rules || {},
+      };
+      renderPolicies();
+    }
+    return;
+  }
+});
+
 document.addEventListener("focusin", (e) => {
   if (e.target.id === "policy-program-search") {
     e.target.dispatchEvent(new Event("input", { bubbles: true }));
@@ -5174,18 +5764,22 @@ document.addEventListener("focusin", (e) => {
 
 document.addEventListener("input", (e) => {
   if (e.target.id === "policy-program-search") {
-    const q = e.target.value.trim().toLowerCase().replace(/^#/, "");
+    const raw = e.target.value.trim().toLowerCase();
+    const q = raw === "all programs" ? "" : raw.replace(/^#/, "");
     const box = $("#policy-program-results");
     if (!box) return;
     const matches = (state.programs || []).filter((p) => {
       const hay = `${p.program_name} ${p.programme_code || ""} ${p.number || ""} ${p.program_id}`.toLowerCase();
       return !q || q.split(/\s+/).every((t) => hay.includes(t));
     });
-    box.innerHTML = matches.length
+    const allOpt = `<button type="button" class="dropdown-item" data-policy-program="">
+      <strong>All Programs</strong> <span class="muted">· Show policies across every program</span>
+    </button>`;
+    box.innerHTML = allOpt + (matches.length
       ? matches.map((p) => `<button type="button" class="dropdown-item" data-policy-program="${esc(p.program_id)}">
           <strong>${esc(p.program_name)}</strong> <span class="muted mono">· #${esc(String(p.number || "—"))} · ${esc(p.programme_code || "")}</span>
         </button>`).join("")
-      : `<div class="hint" style="padding:8px 10px">No matching programs</div>`;
+      : `<div class="hint" style="padding:8px 10px">No matching programs</div>`);
     box.hidden = false;
     return;
   }

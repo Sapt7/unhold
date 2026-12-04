@@ -305,6 +305,8 @@ def validate_rules(category: str, rules: dict[str, Any]) -> None:
         _validate_service_request_policy(rules)
     elif category == PolicyCategory.CAMPAIGN:
         _validate_campaign_policy(rules)
+    elif category == PolicyCategory.SUPPORT:
+        _validate_support_policy(rules)
     elif category == PolicyCategory.REWARDS:
         from cms.services.rewards import validate_rewards_rules
         validate_rewards_rules(rules)
@@ -542,7 +544,17 @@ def _validate_service_request_policy(rules: dict[str, Any]) -> None:
             if flag in gating and not isinstance(gating[flag], bool):
                 raise ValidationFailed(f"gating_criteria.{flag} must be true or false",
                                        code="BAD_SR_POLICY")
-        for num in ("min_cycle_txn_count", "min_cycle_txn_value_paise", "max_historic_dpd"):
+        for flag in ("disallow_open_duplicate",):
+            if flag in gating and not isinstance(gating[flag], bool):
+                raise ValidationFailed(f"gating_criteria.{flag} must be true or false",
+                                       code="BAD_SR_POLICY")
+        if gating.get("max_utilisation_pct") not in (None, "") and not (
+                0 <= float(gating["max_utilisation_pct"]) <= 100):
+            raise ValidationFailed("gating_criteria.max_utilisation_pct must be 0-100",
+                                   code="BAD_SR_POLICY")
+        for num in ("min_cycle_txn_count", "min_cycle_txn_value_paise", "max_historic_dpd",
+                    "min_account_age_days", "cooldown_days", "max_requests_count",
+                    "request_window_days", "max_amount_in_window_paise"):
             if num in gating and gating[num] is not None:
                 if int(gating[num]) < 0:
                     raise ValidationFailed(f"gating_criteria.{num} cannot be negative",
@@ -585,10 +597,19 @@ def _validate_service_request_policy(rules: dict[str, Any]) -> None:
 
 def _validate_campaign_policy(rules: dict[str, Any]) -> None:
     ctype = str(rules.get("campaign_type") or "").upper()
-    if ctype not in ("PRE_DUE_REMINDER", "COLLECTIONS_OTS"):
+    if ctype not in ("PRE_DUE_REMINDER", "COLLECTIONS_OTS", "SURPLUS_REFUND", "DISPUTE_FORM"):
         raise ValidationFailed(
-            "campaign policy requires campaign_type PRE_DUE_REMINDER or COLLECTIONS_OTS",
+            "campaign policy requires campaign_type PRE_DUE_REMINDER, COLLECTIONS_OTS, "
+            "SURPLUS_REFUND or DISPUTE_FORM",
             code="BAD_CAMPAIGN_POLICY")
+    if ctype == "SURPLUS_REFUND":
+        if int(rules.get("min_surplus_age_days") or 0) < 1:
+            raise ValidationFailed("SURPLUS_REFUND campaign needs min_surplus_age_days >= 1",
+                                   code="BAD_CAMPAIGN_POLICY")
+    if ctype == "DISPUTE_FORM":
+        if not isinstance(rules.get("reason_codes"), list) or not rules["reason_codes"]:
+            raise ValidationFailed("DISPUTE_FORM campaign needs a non-empty reason_codes list",
+                                   code="BAD_CAMPAIGN_POLICY")
     if ctype == "PRE_DUE_REMINDER":
         days = rules.get("days_before_due")
         if not isinstance(days, list) or not days or any(int(d) < 0 for d in days):
@@ -601,3 +622,30 @@ def _validate_campaign_policy(rules: dict[str, Any]) -> None:
             raise ValidationFailed(
                 "COLLECTIONS_OTS campaign needs non-empty target_buckets list",
                 code="BAD_CAMPAIGN_POLICY")
+
+
+def _validate_support_policy(rules: dict[str, Any]) -> None:
+    applies = str(rules.get("applies_to_category") or "").upper()
+    if applies not in ("SUPPORT", "REQUEST", "COMPLAINTS", "COMPLAINT", "QUERIES", "QUERY"):
+        raise ValidationFailed(
+            "non-deterministic policy requires applies_to_category in SUPPORT, COMPLAINTS, or QUERIES",
+            code="BAD_SUPPORT_POLICY")
+    is_query = applies in ("QUERIES", "QUERY")
+    code = str(rules.get("catalogue_code") or "").strip()
+    if not code:
+        raise ValidationFailed(
+            "non-deterministic policy requires catalogue_code",
+            code="BAD_SUPPORT_POLICY")
+    if not is_query:
+        det_code = str(rules.get("tagged_deterministic_policy_code") or "").strip()
+        det_id = str(rules.get("tagged_deterministic_policy_id") or "").strip()
+        if not det_code and not det_id:
+            raise ValidationFailed(
+                "support and complaint policies must be tagged to a specific deterministic "
+                "policy instance (tagged_deterministic_policy_id / tagged_deterministic_policy_code)",
+                code="BAD_SUPPORT_POLICY")
+    instr = str(rules.get("agent_instructions") or "").strip()
+    if not instr:
+        raise ValidationFailed(
+            "non-deterministic policy requires non-empty agent_instructions",
+            code="BAD_SUPPORT_POLICY")

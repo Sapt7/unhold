@@ -150,6 +150,22 @@ _REQUESTS = (
     CatalogueEntry("NOC_CLOSURE_CERTIFICATE", "Issue No-Objection Certificate (NOC)", "REQUEST", "STP",
                    "CARD_OPS", 24, params=(),
                    description="Issue NOC / closure certificate for a closed account with zero outstanding."),
+    CatalogueEntry("CARD_UPGRADE", "Upgrade card variant", "REQUEST", "NSTP",
+                   "CARD_OPS", 48, params=("card_id", "target_variant", "reason"),
+                   description="Move a card to the next variant on the program's upgrade path; "
+                               "a new card is issued and the old one is replaced."),
+    CatalogueEntry("DOMESTIC_INTL_USAGE", "Switch domestic or international usage",
+                   "REQUEST", "STP", "CARD_OPS", 1,
+                   params=("scope", "enabled", "card_id", "reason"),
+                   description="Switch all domestic or all international channels (ATM, POS, "
+                               "online, contactless) on or off for one card or every card."),
+    CatalogueEntry("STATEMENT_RETRIGGER", "Re-send statement e-mail", "REQUEST", "STP",
+                   "CARD_OPS", 1, params=("bill_id", "reason"),
+                   description="Re-send a statement e-mail to the registered address; "
+                               "defaults to the latest statement."),
+    CatalogueEntry("BILLING_CYCLE_CHANGE", "Change billing cycle date", "REQUEST", "STP",
+                   "CARD_OPS", 4, params=("preferred_cycle_day", "reason"),
+                   description="Change the account's monthly statement billing cycle day (1-28) via STP."),
 )
 
 _COMPLAINTS = (

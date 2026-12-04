@@ -25,14 +25,17 @@ from sqlalchemy import select
 from agents.config import ADK_APP_NAME, ADK_LIVE_MODEL, ADK_TEXT_MODEL, has_gemini_api_key
 from agents.inbound import build_inbound_root_agent
 from agents.instructions import build_outbound_task_brief, build_program_policy_brief
-from agents.outbound import build_collections_ots_agent, build_pre_due_reminder_agent
+from agents.outbound import (build_collections_ots_agent, build_dispute_form_agent,
+                             build_pre_due_reminder_agent, build_surplus_refund_agent)
 from agents.tools import (
     CURRENT_AGENT_CODE,
     CURRENT_CALLER_VERIFIED,
     CURRENT_VOICE_SESSION_ID,
     answer_customer_query,
+    capture_beneficiary_bank_details,
     check_permissible_policy,
     escalate_to_human_agent,
+    submit_dispute_form,
     log_complaint_or_dispute,
     log_service_request,
     record_promise_to_pay,
@@ -74,6 +77,18 @@ _AGENT_META = {
         "Unstop Collections & OTS Agent",
         "Bucket-driven delinquency collections & policy-gated One-Time Settlement agent",
         ["COLLECTIONS", "PTP_CAPTURE", "ONE_TIME_SETTLEMENT"],
+    ),
+    "SURPLUS_REFUND": (
+        "outbound.surplus",
+        "Unstop Surplus Refund Agent",
+        "Outbound agent capturing beneficiary bank details when a surplus ages past the threshold",
+        ["SURPLUS_REFUND", "BENEFICIARY_CAPTURE", "SURPLUS_WITHDRAWAL"],
+    ),
+    "DISPUTE_FORM": (
+        "outbound.dispute",
+        "Unstop Dispute Form Agent",
+        "Outbound agent completing the dispute form after a dispute is raised",
+        ["DISPUTE_FORM", "CHARGEBACK", "UNRECOGNISED_AUTHORISATION"],
     ),
 }
 
@@ -143,7 +158,85 @@ def _build_agent(mode: str, *, live: bool = False):
         return build_pre_due_reminder_agent(model=mdl)
     if mode == "COLLECTIONS_OTS":
         return build_collections_ots_agent(model=mdl)
+    if mode == "SURPLUS_REFUND":
+        return build_surplus_refund_agent(model=mdl)
+    if mode == "DISPUTE_FORM":
+        return build_dispute_form_agent(model=mdl)
     return build_inbound_root_agent(model=mdl)
+
+
+_IFSC = re.compile(r"\b([A-Za-z]{4}0[A-Za-z0-9]{6})\b")
+_ACCT = re.compile(r"\b(\d{9,18})\b")
+
+
+def _surplus_fallback(message: str, task_id: str | None) -> tuple[str, list[dict[str, Any]]]:
+    low = message.lower()
+    actions: list[dict[str, Any]] = []
+    if not task_id:
+        return "This call needs a surplus refund task.", actions
+    if any(k in low for k in ("keep it", "keep the balance", "not interested", "no refund")):
+        from cms.services.surplus import SurplusRefundService
+        with session_scope() as db:
+            SurplusRefundService(db).record_outcome(
+                task_id, outcome="DECLINED", note=f"Customer keeps the surplus: {message}"[:400],
+                actor="outbound.surplus")
+        return "Understood — the balance stays on your card and will be used against future spends.", actions
+    ifsc = _IFSC.search(message)
+    acct = _ACCT.search(message)
+    if not (ifsc and acct):
+        return ("To refund your surplus I need the account holder name, bank account number "
+                "and IFSC code of your bank account."), actions
+    name = re.search(r"(?:name(?: is)?|holder(?: is)?)\s*[:\-]?\s*([A-Za-z][A-Za-z .]{1,60}?)(?:,|\.|$| account| ifsc| bank)",
+                     message, re.I)
+    bank = re.search(r"(?:bank(?: is)?)\s*[:\-]?\s*([A-Za-z][A-Za-z .]{1,40}?)(?:,|\.|$| account| ifsc)",
+                     message, re.I)
+    acct_type = "CURRENT" if "current" in low else "SAVINGS"
+    with session_scope() as db:
+        holder = name.group(1).strip() if name else None
+        if not holder:
+            t = db.get(OutboundCampaignTask, task_id)
+            from cms.models import Customer
+            c = db.get(Customer, t.customer_id) if t else None
+            holder = c.customer_full_name if c else "Account holder"
+    res = capture_beneficiary_bank_details(
+        task_id, holder, acct.group(1), ifsc.group(1).upper(),
+        bank_name=bank.group(1).strip() if bank and "ifsc" not in bank.group(1).lower() else "",
+        account_type=acct_type)
+    actions.append({"tool": "capture_beneficiary_bank_details", "result": res})
+    if not res.get("ok"):
+        return f"I couldn't save those details: {res.get('message')}. Could you repeat them?", actions
+    return (f"Thank you. I've saved {res['bank_name']} account {res['account_masked']} "
+            f"(IFSC {res['ifsc_code']}) and raised refund request {res.get('request_number') or res['service_request_id']} "
+            f"for INR {res['amount_paise'] / 100:,.2f}. Our operations team approves it before the payout."), actions
+
+
+_REASON_WORDS = (
+    ("UNAUTHORISED", ("did not make", "didn't make", "not me", "unauthori", "fraud", "don't recognise", "dont recognise")),
+    ("DUPLICATE_CHARGE", ("twice", "duplicate", "double")),
+    ("AMOUNT_MISMATCH", ("wrong amount", "more than", "overcharged", "amount mismatch")),
+    ("CANCELLED_NOT_REFUNDED", ("cancel", "refund")),
+    ("NOT_RECEIVED", ("not received", "never received", "not delivered", "never delivered", "didn't receive")),
+    ("DEFECTIVE_GOODS", ("defective", "damaged", "broken")),
+)
+
+
+def _dispute_fallback(message: str, task_id: str | None) -> tuple[str, list[dict[str, Any]]]:
+    low = message.lower()
+    actions: list[dict[str, Any]] = []
+    if not task_id:
+        return "This call needs a dispute form task.", actions
+    reason = next((code for code, words in _REASON_WORDS if any(w in low for w in words)), "OTHER")
+    in_possession = not any(w in low for w in ("lost", "stolen", "don't have the card", "dont have the card"))
+    contacted = any(w in low for w in ("contacted", "spoke to", "called the merchant", "emailed the merchant"))
+    date_match = re.search(r"\b(20\d\d-\d\d-\d\d)\b", message)
+    res = submit_dispute_form(task_id, reason, message[:1000], card_in_possession=in_possession,
+                              merchant_contacted=contacted,
+                              merchant_contact_date_iso=date_match.group(1) if date_match else "")
+    actions.append({"tool": "submit_dispute_form", "result": res})
+    if not res.get("ok"):
+        return f"I couldn't submit the form: {res.get('message')}", actions
+    return (f"Thank you. Your dispute form is submitted with reason "
+            f"{reason.replace('_', ' ').lower()}. We'll update you as the dispute progresses."), actions
 
 
 def _extract_inr_paise(text: str, default_paise: int = 40000) -> int:
@@ -164,6 +257,11 @@ def _local_policy_fallback(
     low = message.lower()
     actions: list[dict[str, Any]] = []
 
+    if mode == "SURPLUS_REFUND":
+        return _surplus_fallback(message, task_id)
+    if mode == "DISPUTE_FORM":
+        return _dispute_fallback(message, task_id)
+
     if "escalat" in low or "supervisor" in low or "human" in low:
         res = escalate_to_human_agent(message)
         actions.append({"tool": "escalate_to_human_agent", "result": res})
@@ -179,6 +277,10 @@ def _local_policy_fallback(
             f"for {ptp_dt} on task {task_id}.",
             actions,
         )
+
+    new_type = _new_request_fallback(account_id, message, low)
+    if new_type:
+        return new_type
 
     if "one time settlement" in low or "ots" in low or "settle" in low:
         amt = _extract_inr_paise(message, default_paise=1000000)
@@ -308,6 +410,58 @@ def _local_policy_fallback(
         f"(Logged Query SR: {qres.get('service_request_id')})",
         actions,
     )
+
+
+def _gated_request(account_id: str, code: str, message: str, params: dict | None = None,
+                   label: str | None = None) -> tuple[str, list[dict[str, Any]]]:
+    actions: list[dict[str, Any]] = []
+    label = label or code.replace("_", " ").title()
+    chk = check_permissible_policy(account_id, code)
+    actions.append({"tool": "check_permissible_policy", "result": chk})
+    if chk.get("ok") and not chk.get("permitted") and chk.get("reason_code") != "POLICY_NOT_CONFIGURED":
+        return f"{label} is not possible right now: {chk.get('summary')}", actions
+    logged = log_service_request(account_id, code, message,
+                                 parameters_json=json.dumps(params or {}))
+    actions.append({"tool": "log_service_request", "result": logged})
+    if not logged.get("ok"):
+        return f"{label} could not be logged: {logged.get('message')}", actions
+    payload = logged.get("response_payload") or {}
+    done = logged.get("status") == "RESOLVED"
+    return (f"{label}: request {logged.get('service_request_id')} "
+            + ("completed. " + ", ".join(f"{k}={v}" for k, v in payload.items() if k != "executed")
+               if done else f"sent for approval ({logged.get('status')}).")), actions
+
+
+def _new_request_fallback(account_id: str, message: str, low: str):
+    if "upgrade" in low:
+        variant = re.search(r"\b(gold|platinum|select)\b", low)
+        return _gated_request(account_id, "CARD_UPGRADE", message,
+                              {"target_variant": variant.group(1).upper()} if variant else {},
+                              "Card upgrade")
+    if ("international" in low or "domestic" in low) and any(
+            w in low for w in ("enable", "disable", "switch", "turn", "block", "allow", "activate", "stop")):
+        scope = "INTERNATIONAL" if "international" in low else "DOMESTIC"
+        enabled = not any(w in low for w in ("disable", "off", "block", "stop"))
+        return _gated_request(account_id, "DOMESTIC_INTL_USAGE", message,
+                              {"scope": scope, "enabled": enabled},
+                              f"{scope.title()} usage {'on' if enabled else 'off'}")
+    if "statement" in low and any(w in low for w in ("resend", "re-send", "again", "retrigger",
+                                                     "didn't get", "did not get", "not received")):
+        return _gated_request(account_id, "STATEMENT_RETRIGGER", message, {},
+                              "Statement re-send")
+    if "address" in low and any(w in low for w in ("change", "update", "new", "moved")):
+        pin = re.search(r"\b(\d{6})\b", message)
+        body = message.split(" to ", 1)[1] if " to " in message else ""
+        parts = [p.strip() for p in re.sub(r"\b\d{6}\b", "", body).split(",") if p.strip()]
+        if not (pin and len(parts) >= 3):
+            return ("Please share the new address as: line 1, city, state and the 6-digit PIN code.",
+                    [])
+        params = {"line1": parts[0], "city": parts[-2], "state": parts[-1],
+                  "pincode": pin.group(1), "address_type": "CORRESPONDENCE"}
+        if len(parts) > 3:
+            params["line2"] = ", ".join(parts[1:-2])
+        return _gated_request(account_id, "ADDRESS_CHANGE", message, params, "Address update")
+    return None
 
 
 def _finalize_turn_sync(vs_id: str, reply_text: str) -> list[dict[str, Any]]:

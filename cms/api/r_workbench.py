@@ -279,7 +279,18 @@ def _dispute_row(session: Session, d: Dispute, accounts: dict, customers: dict) 
             "merchant_name": entry.merchant_name if entry else None,
             "transaction_number": entry.transaction_number if entry else None,
             "transaction_amount_paise": entry.transaction_amount_paise if entry else None,
-            "age_days": (end - opened).days}
+            "age_days": (end - opened).days,
+            "form_submitted": d.dispute_id in _forms_submitted(session)}
+
+
+def _forms_submitted(session: Session) -> set[str]:
+    from cms.models import DisputeForm
+
+    cache = session.info.get("_dispute_forms")
+    if cache is None:
+        cache = set(session.scalars(select(DisputeForm.dispute_id)))
+        session.info["_dispute_forms"] = cache
+    return cache
 
 
 @router.get("/disputes", summary="Client-wide disputes register")
@@ -323,11 +334,100 @@ def dispute_detail(dispute_id: str, session: Session = Depends(db)):
         ServiceRequest.service_request_type == "CHARGEBACK")))
     linked = [r for r in linked if (r.response_payload or {}).get("dispute_id") == dispute_id
               or (r.parameters or {}).get("entry_id") == d.entry_id]
+    from cms.models import DisputeForm, OutboundCampaignTask
+    from cms.services.campaigns import CampaignService
+
+    form = session.scalar(select(DisputeForm).where(DisputeForm.dispute_id == dispute_id))
+    tasks = list(session.scalars(select(OutboundCampaignTask).where(
+        OutboundCampaignTask.reference_type == "DISPUTE",
+        OutboundCampaignTask.reference_id == dispute_id)
+        .order_by(OutboundCampaignTask.created_at.desc())))
     return {"dispute": _dispute_row(session, d, accounts, customers),
             "timeline": [{"operation_id": o.operation_id, "operation_type": o.operation_type,
                           "actor": o.actor, "payload": o.payload,
                           "created_at": o.created_at.isoformat()} for o in ops],
-            "service_requests": [s.service_request(r) for r in linked]}
+            "service_requests": [s.service_request(r) for r in linked],
+            "form": _dispute_form(form) if form else None,
+            "outbound_tasks": CampaignService(session).serialize_many(tasks)}
+
+
+def _dispute_form(f) -> dict:
+    return {"dispute_form_id": f.dispute_form_id, "reason_code": f.reason_code,
+            "description": f.description, "card_in_possession": f.card_in_possession,
+            "merchant_contacted": f.merchant_contacted,
+            "merchant_contact_date": f.merchant_contact_date.isoformat()
+            if f.merchant_contact_date else None,
+            "expected_amount_paise": f.expected_amount_paise,
+            "submitted_via": f.submitted_via, "submitted_by": f.submitted_by,
+            "voice_session_id": f.voice_session_id,
+            "submitted_at": f.submitted_at.isoformat() if f.submitted_at else None}
+
+
+class DisputeFormIn(BaseModel):
+    reason_code: str = Field(min_length=2, max_length=32)
+    description: str = Field(min_length=3, max_length=1000)
+    card_in_possession: bool | None = None
+    merchant_contacted: bool | None = None
+    merchant_contact_date: date | None = None
+    expected_amount_paise: int | None = Field(default=None, gt=0)
+
+
+@router.post("/disputes/{dispute_id}/form", status_code=201,
+             summary="Submit the customer's dispute form")
+def submit_dispute_form(dispute_id: str, payload: DisputeFormIn,
+                        session: Session = Depends(db), actor_name: str = Depends(actor),
+                        key: str | None = Depends(idempotency_key)):
+    from cms.services.disputes import DisputeService
+
+    def work(op):
+        form = DisputeService(session).submit_form(
+            dispute_id, submitted_by=actor_name, submitted_via="CRM",
+            **payload.model_dump())
+        return {"form": _dispute_form(form)}
+
+    dispute = session.get(Dispute, dispute_id)
+    return run_operation(session, operation_type="DISPUTE_FORM_SUBMIT", key=key,
+                         payload={**payload.model_dump(mode="json"), "dispute_id": dispute_id},
+                         actor_name=actor_name,
+                         account_id=dispute.account_id if dispute else None, fn=work)
+
+
+# ---- eligibility checks & agent briefs ----------------------------------------------
+@router.get("/eligibility/checks", summary="Every eligibility check a request policy can use")
+def eligibility_checks():
+    from cms.services.sr_policy import ELIGIBILITY_CHECKS
+
+    return {"items": ELIGIBILITY_CHECKS}
+
+
+@router.get("/policies/{policy_id}/agent-brief",
+            summary="The instruction text agents receive for this policy version")
+def policy_agent_brief(policy_id: str, session: Session = Depends(db)):
+    from cms.services.agent_brief import brief_for
+
+    p = session.get(Policy, policy_id)
+    if not p:
+        raise NotFound("policy not found", details={"policy_id": policy_id})
+    out = brief_for(p.policy_category, p.rules or {}, policy_name=p.policy_name,
+                    policy_code=p.policy_code)
+    out["live"] = p.policy_status == "ACTIVE"
+    return out
+
+
+class BriefPreview(BaseModel):
+    policy_category: str
+    policy_name: str = ""
+    policy_code: str = ""
+    rules: dict[str, Any]
+
+
+@router.post("/policies/agent-brief/preview",
+             summary="Preview agent instructions for rules that are being edited")
+def policy_agent_brief_preview(payload: BriefPreview):
+    from cms.services.agent_brief import brief_for
+
+    return brief_for(payload.policy_category, payload.rules, policy_name=payload.policy_name,
+                     policy_code=payload.policy_code)
 
 
 # ---- policies: versions & diff ------------------------------------------------------

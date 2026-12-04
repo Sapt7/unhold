@@ -7,8 +7,9 @@ from sqlalchemy.orm import Session
 
 from cms.api import serializers as s
 from cms.api.deps import actor, db
-from cms.core.errors import Conflict, NotFound
+from cms.core.errors import Conflict, NotFound, PolicyDenied
 from cms.core.ids import new
+from cms.core.security import require_feature
 from cms.domain.enums import PolicyCategory
 from cms.models import Client, Policy, Product, Program
 from cms.schemas import ClientCreate, PolicyCreate, ProductCreate, ProgramCreate
@@ -54,8 +55,10 @@ def list_products(session: Session = Depends(db)):
 
 
 # ---- programs -------------------------------------------------------------
-@router.post("/programs", status_code=201, summary="Create a program (an issuance)")
-def create_program(payload: ProgramCreate, session: Session = Depends(db)):
+@router.post("/programs", status_code=201,
+             summary="Draft a new program (Maker step — requires Checker activation)")
+def create_program(payload: ProgramCreate, session: Session = Depends(db),
+                   actor_name: str = Depends(require_feature("programs", "create_program"))):
     if not session.get(Client, payload.client_id):
         raise NotFound("client not found", details={"client_id": payload.client_id})
     if not session.get(Product, payload.product_id):
@@ -65,7 +68,35 @@ def create_program(payload: ProgramCreate, session: Session = Depends(db)):
         programme_code=payload.programme_code, program_name=payload.program_name,
         interest_free_days=payload.interest_free_days,
         grace_days=payload.grace_days, default_bill_type=payload.default_bill_type,
-        gst_bp=payload.gst_bp)
+        gst_bp=payload.gst_bp, status="DRAFT", created_by=actor_name)
+    from cms.services.ledger import record_operation
+    record_operation(session, "PROGRAM_DRAFT", actor=actor_name, account_id=None,
+                     payload=payload.model_dump(mode="json"),
+                     result={"program_id": program.program_id, "status": program.status})
+    return s.program(program)
+
+
+@router.post("/programs/{program_id}/activate",
+             summary="Approve and activate a drafted program (Checker step)")
+def activate_program(program_id: str, session: Session = Depends(db),
+                     actor_name: str = Depends(require_feature("programs", "activate_program"))):
+    program = session.get(Program, program_id)
+    if not program:
+        raise NotFound("program not found", details={"program_id": program_id})
+    if program.status == "ACTIVE":
+        raise Conflict("program is already active", code="ALREADY_ACTIVE")
+    if program.created_by and program.created_by == actor_name:
+        raise PolicyDenied(
+            "maker-checker violation: the author of a program cannot activate it",
+            code="MAKER_CHECKER_VIOLATION",
+            details={"created_by": program.created_by, "actor": actor_name})
+    program.status = "ACTIVE"
+    program.approved_by = actor_name
+    session.flush()
+    from cms.services.ledger import record_operation
+    record_operation(session, "PROGRAM_ACTIVATE", actor=actor_name, account_id=None,
+                     payload={"program_id": program_id},
+                     result={"program_id": program.program_id, "status": "ACTIVE"})
     return s.program(program)
 
 
@@ -91,6 +122,8 @@ def get_program(program_id: str, session: Session = Depends(db)):
             "waivers": [s.policy(p) for p in engine.with_category(program_id, "WAIVER")],
             "service_requests": [s.policy(p) for p in
                                  engine.with_category(program_id, "SERVICE_REQUEST")],
+            "support": [s.policy(p) for p in engine.with_category(program_id, "SUPPORT")],
+            "campaigns": [s.policy(p) for p in engine.with_category(program_id, "CAMPAIGN")],
             "loan": [s.policy(p) for p in engine.with_category(program_id, "LOAN")],
             "foreclosure": [s.policy(p) for p in
                             engine.with_category(program_id, "FORECLOSURE")],
@@ -102,13 +135,42 @@ def get_program(program_id: str, session: Session = Depends(db)):
 
 # ---- policies -------------------------------------------------------------
 @router.post("/programs/{program_id}/policies", status_code=201,
-             summary="Attach a policy to a program (new version)")
+             summary="Attach a policy to a program (Maker step — DRAFT)")
 def create_policy(program_id: str, payload: PolicyCreate, session: Session = Depends(db),
-                  actor_name: str = Depends(actor)):
+                  actor_name: str = Depends(require_feature("policies", "create_policy"))):
     program = session.get(Program, program_id)
     if not program:
         raise NotFound("program not found", details={"program_id": program_id})
     validate_rules(payload.policy_category, payload.rules)
+
+    rules_payload = dict(payload.rules)
+    if payload.policy_category == "SUPPORT":
+        applies = str(rules_payload.get("applies_to_category") or "").upper()
+        if applies not in ("QUERIES", "QUERY"):
+            det_id = str(rules_payload.get("tagged_deterministic_policy_id") or "").strip()
+            det_code = str(rules_payload.get("tagged_deterministic_policy_code") or "").strip()
+            det_pol = None
+            if det_id:
+                cand = session.get(Policy, det_id)
+                if cand and cand.program_id == program_id and cand.policy_category != "SUPPORT":
+                    det_pol = cand
+            if not det_pol and det_code:
+                det_pol = session.scalar(
+                    select(Policy).where(
+                        Policy.program_id == program_id,
+                        Policy.policy_code == det_code,
+                        Policy.policy_category != "SUPPORT",
+                    ).order_by(Policy.policy_version.desc())
+                )
+            if not det_pol:
+                raise NotFound(
+                    f"tagged deterministic policy {det_id or det_code!r} does not exist on this program",
+                    details={"program_id": program_id,
+                             "tagged_deterministic_policy_id": det_id,
+                             "tagged_deterministic_policy_code": det_code},
+                )
+            rules_payload["tagged_deterministic_policy_id"] = det_pol.policy_id
+            rules_payload["tagged_deterministic_policy_code"] = det_pol.policy_code
 
     latest = session.scalar(
         select(Policy).where(Policy.program_id == program_id,
@@ -120,7 +182,7 @@ def create_policy(program_id: str, payload: PolicyCreate, session: Session = Dep
         policy_id=new("policy"), program_id=program_id,
         policy_category=payload.policy_category, policy_code=payload.policy_code,
         policy_name=payload.policy_name, policy_version=version,
-        policy_status="DRAFT", rules=payload.rules,
+        policy_status="DRAFT", rules=rules_payload,
         effective_from=payload.effective_from, effective_to=payload.effective_to,
         description=payload.description, created_by=actor_name)
     session.add(policy)
@@ -132,16 +194,67 @@ def create_policy(program_id: str, payload: PolicyCreate, session: Session = Dep
     return s.policy(policy)
 
 
+@router.get("/policies", summary="List policies across programs with optional program and type filters")
+def list_all_policies(
+    program_id: str | None = None,
+    category: str | None = None,
+    policy_setup_type: str | None = None,  # DETERMINISTIC | SUPPORT
+    session: Session = Depends(db),
+):
+    stmt = select(Policy)
+    if program_id:
+        stmt = stmt.where(Policy.program_id == program_id)
+    if category:
+        stmt = stmt.where(Policy.policy_category == category.upper())
+    if policy_setup_type:
+        st = policy_setup_type.upper()
+        if st in ("SUPPORT", "NON_DETERMINISTIC"):
+            stmt = stmt.where(Policy.policy_category == "SUPPORT")
+        elif st == "DETERMINISTIC":
+            stmt = stmt.where(Policy.policy_category != "SUPPORT")
+    rows = list(session.scalars(stmt.order_by(
+        Policy.program_id, Policy.policy_category, Policy.policy_code, Policy.policy_version.desc()
+    )))
+    progs = {p.program_id: p for p in session.scalars(select(Program))}
+    items = []
+    for p in rows:
+        d = s.policy(p)
+        d["policy_setup_type"] = "SUPPORT" if p.policy_category == "SUPPORT" else "DETERMINISTIC"
+        prog = progs.get(p.program_id)
+        d["program_name"] = prog.program_name if prog else p.program_id
+        d["programme_code"] = prog.programme_code if prog else ""
+        items.append(d)
+    return {"items": items, "count": len(items)}
+
+
 @router.get("/programs/{program_id}/policies", summary="List policies for a program")
-def list_policies(program_id: str, category: str | None = None,
-                  session: Session = Depends(db)):
+def list_policies(
+    program_id: str,
+    category: str | None = None,
+    policy_setup_type: str | None = None,
+    session: Session = Depends(db),
+):
     stmt = select(Policy).where(Policy.program_id == program_id)
     if category:
-        stmt = stmt.where(Policy.policy_category == category)
+        stmt = stmt.where(Policy.policy_category == category.upper())
+    if policy_setup_type:
+        st = policy_setup_type.upper()
+        if st in ("SUPPORT", "NON_DETERMINISTIC"):
+            stmt = stmt.where(Policy.policy_category == "SUPPORT")
+        elif st == "DETERMINISTIC":
+            stmt = stmt.where(Policy.policy_category != "SUPPORT")
     rows = list(session.scalars(stmt.order_by(Policy.policy_category,
                                               Policy.policy_code,
                                               Policy.policy_version.desc())))
-    return {"items": [s.policy(p) for p in rows], "count": len(rows)}
+    prog = session.get(Program, program_id)
+    items = []
+    for p in rows:
+        d = s.policy(p)
+        d["policy_setup_type"] = "SUPPORT" if p.policy_category == "SUPPORT" else "DETERMINISTIC"
+        d["program_name"] = prog.program_name if prog else program_id
+        d["programme_code"] = prog.programme_code if prog else ""
+        items.append(d)
+    return {"items": items, "count": len(items)}
 
 
 @router.get("/programs/{program_id}/fees", summary="Fee policies attached to the program")
@@ -161,9 +274,10 @@ def list_fees(program_id: str, session: Session = Depends(db)):
     } for p in rows], "count": len(rows)}
 
 
-@router.post("/policies/{policy_id}/activate", summary="Activate a policy version")
+@router.post("/policies/{policy_id}/activate",
+             summary="Approve and activate a policy version (Checker step)")
 def activate_policy(policy_id: str, session: Session = Depends(db),
-                    actor_name: str = Depends(actor)):
+                    actor_name: str = Depends(require_feature("policies", "activate_policy"))):
     policy = session.get(Policy, policy_id)
     if not policy:
         raise NotFound("policy not found", details={"policy_id": policy_id})

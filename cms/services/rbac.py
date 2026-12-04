@@ -128,9 +128,11 @@ MODULES: list[dict[str, Any]] = [
         "key": "programs",
         "dashboard": "configure",
         "label": "Programs",
-        "description": "Credit programs, configuration and program metrics",
+        "description": "Credit programs, configuration, and maker-checker activation",
         "features": [
             {"key": "view_programs", "label": "View Programs"},
+            {"key": "create_program", "label": "Maker: Draft New Program"},
+            {"key": "activate_program", "label": "Checker: Approve & Activate Program"},
         ],
     },
     {
@@ -140,8 +142,8 @@ MODULES: list[dict[str, Any]] = [
         "description": "Policies attached to a program, versions, diffs and maker-checker activation",
         "features": [
             {"key": "view_policies", "label": "View Policies"},
-            {"key": "create_policy", "label": "Draft a New Version"},
-            {"key": "activate_policy", "label": "Approve & Activate Version"},
+            {"key": "create_policy", "label": "Maker: Draft New Policy Version"},
+            {"key": "activate_policy", "label": "Checker: Approve & Activate Policy Version"},
         ],
     },
     {
@@ -273,11 +275,19 @@ DEFAULT_ROLES: list[tuple[str, str, str, dict[str, Any]]] = [
      _preset({"home", "support", "operations", "batch", "requests", "collections",
               "disputes", "comms", "agents", "calls"},
              {"operations": {"create_settlement"}, "disputes": {"manage_disputes"}})),
+    ("PRODUCT_MAKER", "Program & Policy Maker", "Drafts new programs and new deterministic/support policy versions",
+     _preset({"home", "programs", "policies", "block-defs"},
+             {"programs": {"activate_program"}, "policies": {"activate_policy"}})),
+    ("PRODUCT_CHECKER", "Program & Policy Checker", "Reviews and activates drafted programs and policy versions",
+     _preset({"home", "programs", "policies", "block-defs"},
+             {"programs": {"create_program"}, "policies": {"create_policy"}})),
 ]
 
 DEFAULT_TEAMS: list[tuple[str, str, str, str]] = [
     ("SUPPORT_DESK", "Support Desk", "Frontline customer support agents", "AGENT"),
     ("OPS_DESK", "Operations Desk", "Back-office approvers and settlement ops", "APPROVER"),
+    ("PRODUCT_MAKERS", "Product Makers Team", "Team with Maker permission for new programs and policies", "PRODUCT_MAKER"),
+    ("PRODUCT_CHECKERS", "Product Checkers Team", "Team with Checker permission to approve & activate programs and policies", "PRODUCT_CHECKER"),
 ]
 
 # (user_code, full_name, email, team_code_or_none, direct_role_code_or_none)
@@ -287,6 +297,8 @@ DEFAULT_USERS: list[tuple[str, str, str, str | None, str | None]] = [
     ("ops.approver", "Operations Approver", "approver@unstop.bank", "OPS_DESK", None),
     ("risk.lead", "Risk & Fraud Lead", "risk@unstop.bank", None, "RISK_LEAD"),
     ("collections.mgr", "Collections Manager", "collections@unstop.bank", None, "COLLECTIONS"),
+    ("product.maker", "Product Maker", "maker@unstop.bank", "PRODUCT_MAKERS", None),
+    ("product.checker", "Product Checker", "checker@unstop.bank", "PRODUCT_CHECKERS", None),
 ]
 
 

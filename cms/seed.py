@@ -483,7 +483,95 @@ def _sr_permissible_policies(programme_code: str) -> list[tuple[str, str, str, d
                  "default_action": "REQUIRE_APPROVAL",
                  "default_approval_team": "CARD_OPS",
              }),
+            ("SR_PERMISSIBLE_CARD_UPGRADE", "Permissible Policy: Card Upgrade",
+             "Who can move up the card variant ladder, and who approves it.", {
+                 "service_request_code": "CARD_UPGRADE",
+                 "attached_fee_policy_code": None,
+                 "is_numeric": False,
+                 "gating_criteria": {
+                     "disallow_current_delinquency": True,
+                     "max_historic_dpd": 0,
+                     "min_account_age_days": 60,
+                     "max_utilisation_pct": 80,
+                     "disallow_restrictive_block_code": True,
+                     "allowed_block_codes": ["ACCOUNT_VIP"],
+                     "disallow_open_duplicate": True,
+                     "cooldown_days": 180,
+                 },
+                 "default_action": "REQUIRE_APPROVAL",
+                 "default_approval_team": "CARD_OPS",
+                 "upgrade_path": ([
+                     {"variant": "CLASSIC", "name": "Sapphiro Classic", "annual_fee_paise": 50000},
+                     {"variant": "GOLD", "name": "Sapphiro Gold", "annual_fee_paise": 150000},
+                     {"variant": "PLATINUM", "name": "Sapphiro Platinum", "annual_fee_paise": 500000},
+                 ] if is_premium else [
+                     {"variant": "CLASSIC", "name": "Credit Line Classic", "annual_fee_paise": 0},
+                     {"variant": "SELECT", "name": "Credit Line Select", "annual_fee_paise": 49900},
+                 ]),
+                 "agent_instructions": (
+                     "Explain that a new card with a new number is issued and the current card "
+                     "stops working once the new one is activated. Quote the new annual fee."),
+             }),
+            ("SR_PERMISSIBLE_DOMESTIC_INTL_USAGE", "Permissible Policy: Domestic / International Usage",
+             "Switching all domestic or all international channels on or off.", {
+                 "service_request_code": "DOMESTIC_INTL_USAGE",
+                 "attached_fee_policy_code": None,
+                 "is_numeric": False,
+                 "gating_criteria": {
+                     "disallow_restrictive_block_code": True,
+                     "allowed_block_codes": ["ACCOUNT_VIP"],
+                 },
+                 "default_action": "AUTO_RESOLVE",
+                 "default_approval_team": None,
+                 "agent_instructions": (
+                     "Confirm which scope (domestic or international) and whether to switch it on "
+                     "or off. Switching off is always allowed; remind the customer that switching "
+                     "international on applies to ATM, POS, online and contactless together."),
+             }),
         ])
+    policies.extend([
+        ("SR_PERMISSIBLE_ADDRESS_CHANGE", "Permissible Policy: Address Update",
+         "How often a customer may change their address and who approves it.", {
+             "service_request_code": "ADDRESS_CHANGE",
+             "attached_fee_policy_code": None,
+             "is_numeric": False,
+             "gating_criteria": {
+                 "disallow_open_duplicate": True,
+                 "cooldown_days": 30,
+                 "max_requests_count": 2,
+                 "request_window_days": 180,
+             },
+             "default_action": "AUTO_RESOLVE",
+             "default_approval_team": None,
+             "agent_instructions": (
+                 "Collect line 1, optional line 2, city, state and a 6-digit PIN code, and which "
+                 "address it is (correspondence or permanent). Read the full address back before "
+                 "logging the request."),
+         }),
+        ("SR_PERMISSIBLE_STATEMENT_RETRIGGER", "Permissible Policy: Statement Re-send",
+         "How many times a statement e-mail can be re-sent.", {
+             "service_request_code": "STATEMENT_RETRIGGER",
+             "attached_fee_policy_code": None,
+             "is_numeric": False,
+             "gating_criteria": {
+                 "max_requests_count": 3,
+                 "request_window_days": 30,
+             },
+             "default_action": "AUTO_RESOLVE",
+             "default_approval_team": None,
+             "agent_instructions": (
+                 "Re-send the latest statement unless the customer names a month. Tell them the "
+                 "e-mail goes to their registered address and quote its masked form; if they want "
+                 "it elsewhere, update the e-mail first."),
+         }),
+    ])
+    for _, _, _, rules in policies:
+        if rules.get("service_request_code") == "ONE_TIME_SETTLEMENT":
+            rules["gating_criteria"]["disallow_open_duplicate"] = True
+            rules["agent_instructions"] = (
+                "Offer settlement only when the customer states hardship. Quote the settlement "
+                "amount and the payment date (15 days from approval) and explain that the account "
+                "is closed and reported as settled once paid.")
     return policies
 
 BLOCK_CODES = [
@@ -709,6 +797,144 @@ def seed_catalog(session) -> dict:
                     "BUCKET_90_119": "NPA recovery; offer policy-permitted OTS waiver slab and log ONE_TIME_SETTLEMENT request.",
                 },
                 "agent_code": "outbound.collections",
+            },
+            effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        session.add(Policy(
+            policy_id=new("policy"), program_id=program.program_id,
+            policy_category="CAMPAIGN", policy_code="CAMPAIGN_SURPLUS_REFUND",
+            policy_name="Outbound Campaign: Surplus Refund Bank Details",
+            policy_version=1, policy_status="ACTIVE",
+            description="Calls customers whose surplus has sat unused past the ageing threshold "
+                        "to capture the bank account it should be refunded to.",
+            rules={
+                "campaign_type": "SURPLUS_REFUND",
+                "min_surplus_age_days": 7,
+                "min_surplus_paise": 10000,
+                "max_attempts": 3,
+                "calling_window_ist": {"start": "09:00", "end": "19:00"},
+                "agent_code": "outbound.surplus",
+                "agent_instructions": (
+                    "Explain that the customer has a credit balance on the card, quote the amount, "
+                    "and offer to refund it to their bank account. Never ask for a PIN, CVV or "
+                    "password. If the customer prefers to keep the balance against future spend, "
+                    "record that and end the call."),
+            },
+            effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        session.add(Policy(
+            policy_id=new("policy"), program_id=program.program_id,
+            policy_category="CAMPAIGN", policy_code="CAMPAIGN_DISPUTE_FORM",
+            policy_name="Outbound Campaign: Dispute Form Submission",
+            policy_version=1, policy_status="ACTIVE",
+            description="Calls the customer after a dispute is raised to complete the dispute form.",
+            rules={
+                "campaign_type": "DISPUTE_FORM",
+                "call_within_hours": 24,
+                "max_attempts": 3,
+                "calling_window_ist": {"start": "09:00", "end": "20:00"},
+                "form_fields": ["reason", "description", "card in possession",
+                                "merchant contacted", "date merchant was contacted"],
+                "reason_codes": ["NOT_RECEIVED", "DUPLICATE_CHARGE", "AMOUNT_MISMATCH",
+                                 "UNAUTHORISED", "CANCELLED_NOT_REFUNDED",
+                                 "DEFECTIVE_GOODS", "OTHER"],
+                "agent_code": "outbound.dispute",
+                "agent_instructions": (
+                    "Confirm the transaction (merchant, date, amount) before asking anything else. "
+                    "If the customer says they did not make it, use UNAUTHORISED and offer to block "
+                    "the card. Read the completed form back before submitting it."),
+            },
+            effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        session.add(Policy(
+            policy_id=new("policy"), program_id=program.program_id,
+            policy_category="SUPPORT", policy_code="SUPPORT_BASE_QUERY",
+            policy_name="Support Policy: Base Query Handling",
+            policy_version=1, policy_status="ACTIVE",
+            description="Configurable base instruction for Query Agent (no policy lookup required by default).",
+            rules={
+                "policy_setup_type": "SUPPORT",
+                "applies_to_category": "QUERY",
+                "catalogue_code": "*",
+                "tagged_deterministic_policy_code": "BILL_MINIMUM_DUE",
+                "require_policy_lookup": False,
+                "agent_instructions": (
+                    "All query-type requests do NOT require any policy lookup or pre-flight approval. "
+                    "Answer immediately from authoritative Core CMS data using answer_customer_query "
+                    "and auto-log the query."
+                ),
+            },
+            effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        session.add(Policy(
+            policy_id=new("policy"), program_id=program.program_id,
+            policy_category="SUPPORT", policy_code="SUPPORT_BASE_COMPLAINT",
+            policy_name="Support Policy: Base Complaint Acceptance",
+            policy_version=1, policy_status="ACTIVE",
+            description="Configurable base instruction for Complaint Agent (accept all complaints by default).",
+            rules={
+                "policy_setup_type": "SUPPORT",
+                "applies_to_category": "COMPLAINT",
+                "catalogue_code": "*",
+                "tagged_deterministic_policy_code": "DELINQUENCY_BLOCK_CODE_V1",
+                "allow_all_complaints": True,
+                "agent_instructions": (
+                    "Base policy: Accept and log ANY type of customer complaint into the system. "
+                    "Acknowledge the customer's concern empathetically, gather relevant reference IDs "
+                    "(transaction, authorisation, or fee charge ID when applicable), log the complaint "
+                    "via log_complaint_or_dispute, and quote the logged Service Request ID."
+                ),
+            },
+            effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        session.add(Policy(
+            policy_id=new("policy"), program_id=program.program_id,
+            policy_category="SUPPORT", policy_code="SUPPORT_CARD_REPLACEMENT",
+            policy_name="Support Policy: Card Replacement Guidance",
+            policy_version=1, policy_status="ACTIVE",
+            description="Agent instructions when a customer requests card replacement.",
+            rules={
+                "policy_setup_type": "SUPPORT",
+                "applies_to_category": "REQUEST",
+                "catalogue_code": "CARD_REPLACEMENT",
+                "tagged_deterministic_policy_code": "CARD_REPLACEMENT_FEE",
+                "agent_instructions": (
+                    "Confirm which card (last 4 digits) needs replacement and verify the customer's "
+                    "delivery address before logging CARD_REPLACEMENT. Inform the customer of the "
+                    "applicable card replacement fee (INR 500 + GST) and 48-hour SLA."
+                ),
+            },
+            effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        session.add(Policy(
+            policy_id=new("policy"), program_id=program.program_id,
+            policy_category="SUPPORT", policy_code="SUPPORT_FRAUD",
+            policy_name="Support Policy: Fraud Report Handling",
+            policy_version=1, policy_status="ACTIVE",
+            description="Agent instructions when a customer reports a fraudulent transaction.",
+            rules={
+                "policy_setup_type": "SUPPORT",
+                "applies_to_category": "COMPLAINT",
+                "catalogue_code": "FRAUD",
+                "tagged_deterministic_policy_code": "DELINQUENCY_BLOCK_CODE_V1",
+                "agent_instructions": (
+                    "Treat fraud reports as URGENT. Immediately identify the disputed transaction "
+                    "and card, advise the customer that the card will be permanently blocked for "
+                    "safety, log the FRAUD complaint via log_complaint_or_dispute, and share the "
+                    "4-hour SLA and dispute reference."
+                ),
+            },
+            effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        session.add(Policy(
+            policy_id=new("policy"), program_id=program.program_id,
+            policy_category="SUPPORT", policy_code="SUPPORT_BILLING_CYCLE_CHANGE",
+            policy_name="Support Policy: Billing Cycle Change",
+            policy_version=1, policy_status="ACTIVE",
+            description="Agent instructions for STP billing cycle date change requests.",
+            rules={
+                "policy_setup_type": "SUPPORT",
+                "applies_to_category": "REQUEST",
+                "catalogue_code": "BILLING_CYCLE_CHANGE",
+                "tagged_deterministic_policy_code": "BILLING_CYCLE",
+                "agent_instructions": (
+                    "Allow the customer to choose any preferred monthly statement date between "
+                    "day 1 and day 28. Confirm the chosen day, log BILLING_CYCLE_CHANGE (STP), "
+                    "and communicate the updated next statement date immediately."
+                ),
             },
             effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
         for alias, description, category, level, btype, priority, matrix in BLOCK_CODES:
@@ -1024,6 +1250,11 @@ def seed_scenarios(session, catalog) -> dict:
     BillingService(session).run_statement(account_a_cl, as_of=line_statement)
     BillingService(session).receive_repayment(account_a_cl, amount_paise=500000,
                                               channel="PG")
+    # The surplus has sat unused for 10 days, past the 7-day refund-call threshold.
+    from cms.models import LedgerEntry as _LE
+    for voucher_id in set(session.scalars(select(_LE.voucher_id).where(
+            _LE.account_id == account_a_cl, _LE.ledger_code == "SURPLUS"))):
+        _backdate(session, voucher_id, 10)
 
     # ---- Ishita: delinquent, progressive block code by ageing
     ishita = customers.create_relationship(
@@ -1138,6 +1369,9 @@ def seed_scenarios(session, catalog) -> dict:
     record_operation(session, "COLLECTION_ASSIGN", actor="admin", account_id=account_b,
                      payload={"assigned_to": "collections.mgr", "queue": "BUCKET_60_89"})
 
+    session.flush()
+    from cms.services.campaigns import CampaignService
+    CampaignService(session).run_surplus_refund_campaign(as_of=date.today())
     _seed_unhold(session, [account_a, account_b, account_c],
                  [aarav_cc, aarav_cl, ishita_cc, rohan_cc])
 
