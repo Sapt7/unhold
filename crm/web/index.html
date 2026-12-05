@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Unstop — Credit Core &amp; Operations Console</title>
+<title>Unhold — Credit Core &amp; Operations Console</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231B4DFF'/><path d='M9 8v10a7 7 0 0 0 14 0V8' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round'/><circle cx='23' cy='8' r='2.5' fill='%2310B981'/></svg>" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="/console/styles.css?v=21" />
-<link rel="stylesheet" href="/console/workbench.css?v=21" />
-<script>try{if(localStorage.getItem("unstop.theme")==="dark")document.documentElement.dataset.theme="dark";if(localStorage.getItem("unstop.rail")==="collapsed")document.documentElement.dataset.rail="collapsed";}catch(e){}</script>
+<link rel="stylesheet" href="/console/workbench.css?v=23" />
+<script>try{if(localStorage.getItem("unhold.theme")==="dark")document.documentElement.dataset.theme="dark";if(localStorage.getItem("unhold.rail")==="collapsed")document.documentElement.dataset.rail="collapsed";}catch(e){}</script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -50,7 +50,7 @@
         </svg>
       </div>
       <div class="brand-text">
-        <div class="brand-name">Unstop</div>
+        <div class="brand-name">Unhold</div>
         <div class="brand-sub">Credit Core &amp; Ops</div>
       </div>
       <button class="rail-toggle" id="rail-toggle" type="button" aria-label="Collapse navigation" title="Collapse navigation">
@@ -108,9 +108,9 @@
         <span class="nav-text"><span class="nav-label">Programs</span><span class="nav-hint">Products and their health</span></span>
         <span class="nav-count" data-count="programs" hidden></span>
       </a>
-      <a class="nav-item" href="#/policies" data-view="policies" title="Policies">
+      <a class="nav-item" href="#/policies" data-view="policies" title="Deterministic Policies">
         <svg class="nav-icon" aria-hidden="true"><use href="#i-doc"/></svg>
-        <span class="nav-text"><span class="nav-label">Policies</span><span class="nav-hint">Draft, compare, approve versions</span></span>
+        <span class="nav-text"><span class="nav-label">Policies</span><span class="nav-hint">Deterministic fee, loan, bill &amp; rewards rules</span></span>
         <span class="nav-count" data-count="policies" hidden></span>
       </a>
       <a class="nav-item" href="#/block-defs" data-view="block-defs" title="Block Code Defs">
@@ -123,46 +123,51 @@
         <span class="nav-text"><span class="nav-label">Access Control</span><span class="nav-hint">Users, roles and permissions</span></span>
         <span class="nav-count" data-count="admin" hidden></span>
       </a>
-    </div>
-    <div class="nav-group" data-group="monitor">
-      <div class="nav-group-label">Monitor</div>
       <a class="nav-item" href="#/audit" data-view="audit" title="Audit Trail">
         <svg class="nav-icon" aria-hidden="true"><use href="#i-list"/></svg>
         <span class="nav-text"><span class="nav-label">Audit Trail</span><span class="nav-hint">Who changed what, and when</span></span>
         <span class="nav-count" data-count="audit" hidden></span>
       </a>
-      <a class="nav-item" href="#/comms" data-view="comms" title="Statement E-mails">
-        <svg class="nav-icon" aria-hidden="true"><use href="#i-mail"/></svg>
-        <span class="nav-text"><span class="nav-label">Statement E-mails</span><span class="nav-hint">Delivery of statement e-mails</span></span>
-        <span class="nav-count" data-count="comms" hidden></span>
-      </a>
-      <a class="nav-item" href="#/batch" data-view="batch" title="Batch & Events">
-        <svg class="nav-icon" aria-hidden="true"><use href="#i-clock"/></svg>
-        <span class="nav-text"><span class="nav-label">Batch & Events</span><span class="nav-hint">EOD / SOD runs and day types</span></span>
-        <span class="nav-count" data-count="batch" hidden></span>
-      </a>
+    </div>
+    <div class="nav-group" data-group="monitor">
+      <div class="nav-group-label">Agents</div>
       <a class="nav-item" href="#/agents" data-view="agents" title="Voice Agents">
         <svg class="nav-icon" aria-hidden="true"><use href="#i-mic"/></svg>
-        <span class="nav-text"><span class="nav-label">Voice Agents</span><span class="nav-hint">Agents and their footprint</span></span>
+        <span class="nav-text"><span class="nav-label">Voice Agents</span><span class="nav-hint">Coordinator &amp; specialist roster</span></span>
         <span class="nav-count" data-count="agents" hidden></span>
       </a>
       <a class="nav-item" href="#/calls" data-view="calls" title="Voice Sessions">
         <svg class="nav-icon" aria-hidden="true"><use href="#i-wave"/></svg>
-        <span class="nav-text"><span class="nav-label">Voice Sessions</span><span class="nav-hint">Calls, transcripts, actions</span></span>
+        <span class="nav-text"><span class="nav-label">Voice Sessions</span><span class="nav-hint">Transcripts, issues &amp; human evals</span></span>
         <span class="nav-count" data-count="calls" hidden></span>
       </a>
       <a class="nav-item" href="#/footprint" data-view="footprint" title="Voice Footprint">
         <svg class="nav-icon" aria-hidden="true"><use href="#i-chart"/></svg>
-        <span class="nav-text"><span class="nav-label">Voice Footprint</span><span class="nav-hint">Containment and trends</span></span>
+        <span class="nav-text"><span class="nav-label">Voice Footprint</span><span class="nav-hint">Live caller &amp; last 10 sessions</span></span>
         <span class="nav-count" data-count="footprint" hidden></span>
+      </a>
+      <a class="nav-item" href="#/agent-policies" data-view="agent-policies" title="Agent Policies">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-doc"/></svg>
+        <span class="nav-text"><span class="nav-label">Agent Policies</span><span class="nav-hint">Support, waiver &amp; agentic rules</span></span>
+        <span class="nav-count" data-count="agent-policies" hidden></span>
       </a>
     </div>
     <div class="nav-group" data-group="sandbox">
-      <div class="nav-group-label">Sandbox</div>
+      <div class="nav-group-label">Simulate</div>
       <a class="nav-item" href="#/simulator" data-view="simulator" title="Book Simulator">
         <svg class="nav-icon" aria-hidden="true"><use href="#i-flask"/></svg>
         <span class="nav-text"><span class="nav-label">Book Simulator</span><span class="nav-hint">Isolated books, time travel</span></span>
         <span class="nav-count" data-count="simulator" hidden></span>
+      </a>
+      <a class="nav-item" href="#/batch" data-view="batch" title="Batch & Events">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-clock"/></svg>
+        <span class="nav-text"><span class="nav-label">Batch &amp; Events</span><span class="nav-hint">EOD / SOD runs and day types</span></span>
+        <span class="nav-count" data-count="batch" hidden></span>
+      </a>
+      <a class="nav-item" href="#/comms" data-view="comms" title="Statement E-mails">
+        <svg class="nav-icon" aria-hidden="true"><use href="#i-mail"/></svg>
+        <span class="nav-text"><span class="nav-label">Statement E-mails</span><span class="nav-hint">Delivery of statement e-mails</span></span>
+        <span class="nav-count" data-count="comms" hidden></span>
       </a>
     </div>
     </nav>
@@ -316,10 +321,18 @@
 
       <section id="view-policies" class="view">
         <div class="view-head">
-          <h1>Policies</h1>
-          <p class="view-sub">Draft a new version, compare it with the live one, and send it for approval. Live versions are never edited.</p>
+          <h1>Deterministic Policies</h1>
+          <p class="view-sub">Configure core deterministic rules (Fee, Loan, Bill, Billing Cycle, Rewards, Repayment, Delinquency) per program. Agentic policies live under Agents → Agent Policies.</p>
         </div>
         <div id="policies-body"></div>
+      </section>
+
+      <section id="view-agent-policies" class="view">
+        <div class="view-head">
+          <h1>Agent Policies</h1>
+          <p class="view-sub">Configure non-deterministic &amp; agentic policies (Support instructions, Waivers, Foreclosure, Cancellation) and attach them to programs.</p>
+        </div>
+        <div id="agent-policies-body"></div>
       </section>
 
       <section id="view-agents" class="view">
@@ -370,10 +383,11 @@
 
 <div id="drawer" class="drawer" hidden></div>
 <div id="cmdk" class="cmdk-backdrop" hidden></div>
-<script src="/console/voice_studio.js?v=21"></script>
-<script src="/console/app.js?v=21"></script>
-<script src="/console/workbench.js?v=21"></script>
-<script src="/console/enhance.js?v=21"></script>
-<script src="/console/offers.js?v=21"></script>
+<script src="/console/voice_studio.js?v=26"></script>
+<script src="/console/app.js?v=30"></script>
+<script src="/console/workbench.js?v=31"></script>
+<script src="/console/enhance.js?v=31"></script>
+<script src="/console/offers.js?v=24"></script>
+<script src="/console/languages.js?v=2"></script>
 </body>
 </html>

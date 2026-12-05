@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-ADK_APP_NAME = "unstop_voice_agents"
+ADK_APP_NAME = "unhold_voice_agents"
 ADK_TEXT_MODEL = os.getenv("ADK_TEXT_MODEL", "gemini-3.5-flash-lite")
 ADK_LIVE_MODEL = os.getenv(
     "ADK_LIVE_MODEL", "gemini-3.1-flash-live-preview"
@@ -18,12 +18,15 @@ ADK_LIVE_LANGUAGE_CODE = os.getenv("ADK_LIVE_LANGUAGE_CODE", "en-IN")
 ADK_LIVE_VOICE_NAME = os.getenv("ADK_LIVE_VOICE_NAME", "Kore")
 
 
-def build_live_speech_config():
-    """Return Gemini Live SpeechConfig pinned to Indian English (en-IN) by default."""
+def build_live_speech_config(language_code: str | None = None):
+    """Gemini Live SpeechConfig for the call's language (Indian English by default).
+
+    ``language_code`` is a speech locale such as "ta-IN"; see cms.domain.languages.
+    """
     from google.genai import types
 
     return types.SpeechConfig(
-        language_code=ADK_LIVE_LANGUAGE_CODE,
+        language_code=language_code or ADK_LIVE_LANGUAGE_CODE,
         voice_config=types.VoiceConfig(
             prebuilt_voice_config=types.PrebuiltVoiceConfig(
                 voice_name=ADK_LIVE_VOICE_NAME

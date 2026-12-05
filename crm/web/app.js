@@ -421,6 +421,7 @@ function setView(view) {
   if (view === "simulator") renderSimulator();
   if (view === "programs") { state.selectedProgramId = null; renderPrograms(); }
   if (view === "policies") { state.selectedPolicyId = null; renderPolicies(); }
+  if (view === "agent-policies" && typeof renderAgentPolicies === "function") renderAgentPolicies();
   if (view === "agents") renderAgents();
   if (view === "calls") renderCalls();
   if (view === "footprint") renderFootprint();
@@ -2103,21 +2104,28 @@ async function renderDrill(panel, drill) {
   if (drill.kind === "request") {
     const data = await api(`${CRM}/service-requests/${drill.id}`);
     const r = data.request;
-    panel.innerHTML = `<div class="card">
-      ${drillBar(r.subject || r.type, `#${r.number ?? "—"} · ${r.service_request_id}`)}
-      <div class="grid grid-2" style="margin-top:12px">
-        <div class="list-row"><span class="k">Category</span><span class="v">${esc(humanize(r.category))}</span></div>
-        <div class="list-row"><span class="k">Type</span><span class="v">${esc(shortRequestType(r.type))}</span></div>
-        <div class="list-row"><span class="k">Workflow</span><span class="v">${esc(humanize(r.workflow_type || "—"))}</span></div>
-        <div class="list-row"><span class="k">Team</span><span class="v">${esc(humanize(state.teamNames?.[r.assigned_team_id] || "—"))}</span></div>
-        <div class="list-row"><span class="k">Status</span><span class="v">${badge(r.status)}</span></div>
-        <div class="list-row"><span class="k">Remarks</span><span class="v">${esc(r.resolution_reason || r.resolution || "—")}</span></div>
-        <div class="list-row"><span class="k">Raised</span><span class="v">${shortDateTime(r.created_at)}</span></div>
-        <div class="list-row"><span class="k">SLA due</span><span class="v">${shortDateTime(r.sla_due_at)}</span></div>
+    const issueLabel = r.catalogue_name || shortRequestType(r.type);
+    const issueCode = r.catalogue_code || r.type || "—";
+    const srAlias = r.alias || (r.number ? `SR-${r.number}` : r.service_request_id);
+    const acctDisplay = r.account_number ? `#${r.account_number}` : (r.account_id || "—");
+    panel.innerHTML = `<div class="card" style="margin-bottom:16px">
+      ${drillBar(`${srAlias} · ${issueLabel}`, `${humanize(r.category)} · ${issueCode}`)}
+      ${r.catalogue_description ? `<p class="hint" style="margin:6px 0 12px">${esc(r.catalogue_description)}</p>` : ""}
+      <div class="grid grid-4" style="gap:10px;margin-top:12px">
+        <div class="kv"><span class="k">Service Request</span><span class="v mono strong"><a href="#" class="entity-link" data-open-sr="${esc(r.service_request_id)}">${esc(srAlias)}</a></span></div>
+        <div class="kv"><span class="k">Account</span><span class="v mono">${r.account_id ? `<a href="#/support/${esc(r.account_id)}" class="entity-link" data-open-acct="${esc(r.account_id)}">${esc(acctDisplay)}</a>` : esc(acctDisplay)}${r.customer_name ? `<br><span class="muted" style="font-size:11.5px;font-family:var(--sans)">${esc(r.customer_name)}${r.program_name ? ` · <a href="#/programs" class="entity-link" data-open-program="1">${esc(r.program_name)}</a>` : ""}</span>` : ""}</span></div>
+        <div class="kv"><span class="k">Specific Issue Type</span><span class="v strong">${esc(issueLabel)}<br><span class="muted mono" style="font-size:11px">${esc(issueCode)}</span></span></div>
+        <div class="kv"><span class="k">Category &amp; Workflow</span><span class="v">${badge(humanize(r.category))} ${badge(r.workflow_type || "—", r.workflow_type === "STP" ? "ok" : "warn")}</span></div>
+        <div class="kv"><span class="k">Status</span><span class="v">${badge(r.status)}</span></div>
+        <div class="kv"><span class="k">Assigned Team</span><span class="v">${esc(humanize(state.teamNames?.[r.assigned_team_id] || "—"))}</span></div>
+        <div class="kv"><span class="k">Raised</span><span class="v">${shortDateTime(r.created_at)}</span></div>
+        <div class="kv"><span class="k">Remarks / Resolution</span><span class="v">${esc(r.resolution_reason || r.resolution || "—")}</span></div>
       </div>
-      ${r.description ? `<p class="hint" style="margin-top:10px">${esc(r.description)}</p>` : ""}
+      ${r.description ? `<div class="kv" style="margin-top:12px"><span class="k">Issue Details / Description</span><span class="v">${esc(r.description)}</span></div>` : ""}
+      ${r.parameters && Object.keys(r.parameters).length ? `<div style="margin-top:12px"><details class="unhold-expand" open><summary>Request Parameters</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(r.parameters, null, 2))}</pre></div></details></div>` : ""}
+      ${r.response_payload && Object.keys(r.response_payload).length ? `<div style="margin-top:12px"><details class="unhold-expand" open><summary>Execution / Query Result Details</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(r.response_payload, null, 2))}</pre></div></details></div>` : ""}
     </div>
-    <div class="card"><div class="card-head"><h2>Timeline</h2><span class="muted mono">${data.notes.length}</span></div>
+    <div class="card"><div class="card-head"><h2>Timeline &amp; Notes</h2><span class="muted mono">${data.notes.length}</span></div>
       ${data.notes.map((n) => `<div class="list-row"><span class="k">${shortDateTime(n.created_at)} · ${esc(n.author || "system")}</span>
         <span class="v">${esc(n.note)}</span></div>`).join("") || `<p class="hint">No notes.</p>`}</div>`;
     return;
@@ -2779,7 +2787,7 @@ async function renderBlockDefs() {
               <td>${badge(d.type, d.type === "PERMANENT" ? "bad" : "warn")}</td>
               <td class="num mono">${d.priority}</td>
               <td>${badge(d.status)}</td>
-              <td><details class="unstop-expand"><summary>View Matrix</summary>
+              <td><details class="unhold-expand"><summary>View Matrix</summary>
                 <div class="expand-body"><div class="matrix">
                   ${Object.entries(d.function_matrix || {}).map(([k, v]) => `
                     <div class="matrix-cell ${v ? "" : "is-denied"}"><span>${esc(humanize(k))}</span>
@@ -3200,10 +3208,8 @@ function policyProgramSearchCard(selectedProg, policyCount) {
         </div>
         <div class="field">
           <label>Policy Setup Type</label>
-          <select id="policy-filter-setup">
-            <option value="" ${!setupFilter ? "selected" : ""}>All Policy Types</option>
-            <option value="DETERMINISTIC" ${setupFilter === "DETERMINISTIC" ? "selected" : ""}>Deterministic Policy</option>
-            <option value="NON_DETERMINISTIC" ${setupFilter === "NON_DETERMINISTIC" || setupFilter === "SUPPORT" ? "selected" : ""}>Non-Deterministic Policy</option>
+          <select id="policy-filter-setup" disabled>
+            <option value="DETERMINISTIC" selected>Deterministic Policy (Configure)</option>
           </select>
         </div>
         <div class="field">
@@ -3238,8 +3244,8 @@ async function renderPolicies() {
 
   const qs = new URLSearchParams();
   qs.set("ui_only", "true");
+  qs.set("policy_setup_type", "DETERMINISTIC");
   if (selected) qs.set("program_id", selected);
-  if (state.policyFilterSetup) qs.set("policy_setup_type", state.policyFilterSetup);
   if (state.policyFilterCategory) qs.set("category", state.policyFilterCategory);
 
   const data = await api(`${CMS}/policies?${qs.toString()}`).catch(() => ({ items: [] }));
@@ -3308,7 +3314,7 @@ async function renderPolicies() {
               </div>`).join("")}
           </div>` : `<p class="hint">No rule parameters configured.</p>`}
         </div>
-        <details class="unstop-expand">
+        <details class="unhold-expand">
           <summary>View Raw JSON Rule Definition</summary>
           <div class="expand-body"><pre class="code-block">${esc(JSON.stringify(pol.rules || {}, null, 2))}</pre></div>
         </details>`;
@@ -3547,8 +3553,7 @@ async function renderPolicies() {
         <form data-form="policy-create" class="form-grid">
           <div class="field"><label>Policy Setup Type</label>
             <select id="policy-create-setup-type" name="policy_setup_type">
-              <option value="DETERMINISTIC" ${createSetup === "DETERMINISTIC" ? "selected" : ""}>Deterministic Policy (Fee / Loan / Bill / Billing Cycle)</option>
-              <option value="NON_DETERMINISTIC" ${createSetup === "NON_DETERMINISTIC" ? "selected" : ""}>Non-Deterministic Policy (Support / Complaints / Queries)</option>
+              <option value="DETERMINISTIC" selected>Deterministic Policy (Fee / Loan / Bill / Billing Cycle / Rewards)</option>
             </select></div>
           <div class="field"><label>Program</label>
             <select id="policy-create-program" name="program_id" required>
@@ -3751,6 +3756,9 @@ async function renderAgents() {
           <option value="OFFER_INTIMATION">Outbound: Offer call</option>
         </select>
       </div>
+      <div class="field"><label>Language</label>
+        <select name="language">${typeof languageOptions === "function" ? languageOptions("", true) : `<option value="">Follow the customer</option>`}</select>
+      </div>
       <div class="field full"><label>Customer Message</label>
         <input name="message" required placeholder="e.g. What is my outstanding balance? / Please waive my late payment charge of INR 400 / I want a One Time Settlement of INR 10000" />
       </div>
@@ -3918,21 +3926,17 @@ async function showCallDetail(sessionId) {
 async function renderFootprint() {
   const body = $("#footprint-body");
   if (!body) return;
-  const [fp, agents, telCfg, custDir] = await Promise.all([
-    api(`${CMS}/unhold/footprint`).catch(() => null),
-    api(`${CMS}/unhold/agents`).catch(() => ({ items: [] })),
-    api(`${CMS}/telephony/config`).catch(() => null),
+  const [custDir, recent] = await Promise.all([
     api(`${CRM}/customers?limit=50`).catch(() => ({ items: [] })),
+    api(`${CMS}/unhold/sessions?limit=10`).catch(() => ({ items: [] })),
   ]);
-  if (!fp) { body.innerHTML = `<div class="card"><p class="hint">Unhold is not reachable.</p></div>`; return; }
-  const stat = (label, value) => `<div class="stat"><div class="stat-label">${label}</div>
-    <div class="stat-value">${value}</div></div>`;
   const flatAccounts = [];
   for (const c of (custDir.items || [])) {
     for (const a of (c.accounts || [])) {
       flatAccounts.push({
         account_id: a.account_id,
         customer_name: c.name || c.full_name || c.customer_full_name || "Customer",
+        mobile: c.mobile || c.customer_mobile_number || "",
         program_name: a.program_name || a.programme_code || a.program_id || c.program_id || "",
         dpd: a.dpd || 0,
       });
@@ -3941,60 +3945,46 @@ async function renderFootprint() {
   const studioHtml = typeof window.renderLiveVoiceStudioHtml === "function"
     ? window.renderLiveVoiceStudioHtml(flatAccounts)
     : "";
-  const telCard = telCfg ? `
-    <div class="card" style="margin-top:16px">
-      <div class="card-head">
-        <div>
-          <h2>Gemini Live API &amp; Telephony Connector (Twilio Media Streams)</h2>
-          <p class="hint">Real-time bidirectional voice streaming (8 kHz μ-law ↔ 16/24 kHz PCM) with automatic transcript, action, and issue persistence.</p>
-        </div>
-        <div class="btn-row">
-          ${badge(telCfg.gemini_ready ? `GEMINI LIVE: ${telCfg.live_model}` : "GEMINI KEY NOT SET", telCfg.gemini_ready ? "ok" : "warn")}
-          ${badge(telCfg.configured ? `TWILIO: ${telCfg.from_number}` : "TWILIO ENV PENDING", telCfg.configured ? "ok" : "info")}
-        </div>
-      </div>
-      <div class="grid grid-2" style="gap:10px">
-        <div class="kv"><span class="k">Inbound Voice Webhook (POST)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.inbound_voice_url || "—")}</span></div>
-        <div class="kv"><span class="k">Media Stream WebSocket (WSS)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.media_stream_wss || "—")}</span></div>
-        <div class="kv"><span class="k">Outbound Call Trigger (POST)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.outbound_trigger_url || "—")}</span></div>
-        <div class="kv"><span class="k">Call Status Callback (POST)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.status_callback_url || "—")}</span></div>
-      </div>
-    </div>` : "";
+  const sessions = (recent.items || []).slice(0, 10);
   body.innerHTML = `
     ${studioHtml}
-    <div id="call-detail" style="margin-bottom:16px"></div>
-    <div class="card"><div class="grid grid-4">
-      ${stat("Sessions", fp.sessions)}
-      ${stat("Contained", `${fp.contained} (${fp.sessions ? Math.round(fp.contained * 100 / fp.sessions) : 0}%)`)}
-      ${stat("Escalated", fp.escalated)}
-      ${stat("Average call", `${Math.floor(fp.average_duration_seconds / 60)}m ${fp.average_duration_seconds % 60}s`)}
-    </div></div>
-    ${telCard}
-    <div class="card" style="margin-top:16px">
-      <div class="card-head"><h2>Actions by type</h2>
-        <span class="muted mono">${fp.actions} actions</span></div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-head" style="padding:14px 16px 12px;margin:0;border-bottom:1px solid var(--line)">
+        <div>
+          <h2 style="margin:0">Last 10 Sessions</h2>
+          <p class="hint">Click any session to inspect its full transcript, created service requests, action confidence, mood, and evaluation.</p>
+        </div>
+        <span class="mono muted">${sessions.length} recent</span>
+      </div>
       <div class="table-wrap"><table class="data">
-        <thead><tr><th>Action</th><th class="num">Count</th><th class="num">Amount</th></tr></thead>
-        <tbody>${Object.entries(fp.actions_by_type || {}).map(([type, v]) => `<tr>
-          <td class="strong">${esc(type)}</td><td class="num">${v.count}</td>
-          <td class="num">${money(v.amount_paise)}</td></tr>`).join("")
-          || `<tr><td colspan="3" class="muted">No actions.</td></tr>`}</tbody>
-      </table></div>
-      <div class="hint" style="margin-top:8px">Total moved ${money(fp.amount_moved_paise)} ·
-        ${fp.queries_answered} queries answered · ${fp.service_requests} service requests raised.</div>
-    </div>
-    <div class="card" style="margin-top:16px">
-      <div class="card-head"><h2>Per agent</h2></div>
-      <div class="table-wrap"><table class="data">
-        <thead><tr><th>Agent</th><th class="num">Sessions</th><th class="num">Completed</th>
-          <th class="num">Escalated</th><th class="num">Actions</th><th class="num">Money</th><th></th></tr></thead>
-        <tbody>${(agents.items || []).map((a) => `<tr>
-          <td class="strong">${esc(a.name)} <span class="muted mono">${esc(a.code)}</span></td>
-          <td class="num">${a.sessions}</td><td class="num">${a.completed}</td>
-          <td class="num">${a.escalated}</td><td class="num">${a.actions}</td>
-          <td class="num">${money(a.amount_moved_paise)}</td>
-          <td><button class="btn btn-secondary btn-sm" data-agent-footprint="${esc(a.voice_agent_id)}">Sessions</button></td>
-        </tr>`).join("")}</tbody>
+        <thead><tr>
+          <th style="white-space:nowrap">Started</th>
+          <th style="white-space:nowrap">Agent</th>
+          <th style="white-space:nowrap">Direction</th>
+          <th style="white-space:nowrap">Outcome</th>
+          <th style="white-space:nowrap">Mood</th>
+          <th class="num" style="white-space:nowrap">Agent CSAT</th>
+          <th style="white-space:nowrap">Human Eval</th>
+          <th class="num" style="white-space:nowrap">Duration</th>
+        </tr></thead>
+        <tbody>${sessions.map((c) => {
+          const mood = c.overall_mood || c.sentiment || "—";
+          const moodTone = ["POSITIVE", "CALM"].includes(mood) ? "ok" : (["FRUSTRATED", "DISTRESSED", "ANGRY"].includes(mood) ? "bad" : "plain");
+          const evBadge = c.human_eval_rating
+            ? badge(`★ ${c.human_eval_rating}/5`, c.human_eval_verdict === "FAIL" ? "bad" : (c.human_eval_verdict === "NEEDS_COACHING" ? "warn" : "ok"))
+            : `<span class="muted">Pending</span>`;
+          return `<tr class="row-link" tabindex="0" data-call-session="${esc(c.session_id)}">
+            <td style="white-space:nowrap"><a href="#" class="entity-link" data-call-session="${esc(c.session_id)}">${shortDateTime(c.started_at)}</a></td>
+            <td style="white-space:nowrap"><a href="#" class="entity-link" data-open-agent="${esc(c.agent_id)}">${esc(c.agent_name || c.agent_id)}</a></td>
+            <td style="white-space:nowrap">${esc(humanize(c.direction || "INBOUND"))}</td>
+            <td style="white-space:nowrap">${badge(c.outcome || c.status, c.escalated ? "warn" : "ok")}</td>
+            <td style="white-space:nowrap">${mood === "—" ? "—" : badge(humanize(mood), moodTone)}</td>
+            <td class="num" style="white-space:nowrap">${c.agent_csat_score != null ? `<strong>${c.agent_csat_score}/5</strong>` : "—"}</td>
+            <td style="white-space:nowrap">${evBadge}</td>
+            <td class="num" style="white-space:nowrap">${Math.floor((c.duration_seconds || 0) / 60)}m ${(c.duration_seconds || 0) % 60}s</td>
+          </tr>`;
+        }).join("")
+          || `<tr><td colspan="8" class="muted" style="padding:16px">No sessions recorded yet. Start a live call above.</td></tr>`}</tbody>
       </table></div>
     </div>`;
 }
@@ -4135,7 +4125,8 @@ document.addEventListener("submit", async (e) => {
     renderAccountPanel();
     return;
   }
-  if (!kind || !kind.startsWith("sim-")) return;
+  // The agent chat and request check are handled further down this listener.
+  if (!kind || !(kind.startsWith("sim-") || kind === "adk-agent-chat" || kind === "voice-policy-check")) return;
   e.preventDefault();
   const data = Object.fromEntries(new FormData(form).entries());
   try {
@@ -4183,6 +4174,7 @@ document.addEventListener("submit", async (e) => {
           account_id: data.account_id,
           mode: data.mode || "INBOUND",
           message: data.message,
+          language: data.language || null,
         },
       });
       if (out) {
@@ -4192,6 +4184,7 @@ document.addEventListener("submit", async (e) => {
               <strong>Agent Reply</strong>
               <div class="btn-row">
                 ${badge(res.engine, "info")}
+                ${res.language ? badge(typeof languageLabel === "function" ? languageLabel(res.language) : res.language, "plain") : ""}
                 ${badge(`Session: ${res.session_id.slice(0, 12)}…`, "plain")}
               </div>
             </div>
@@ -4776,39 +4769,53 @@ document.addEventListener("click", async (e) => {
 
 async function openRequest(requestId) {
   state.selectedRequestId = requestId;
+  if (state.view !== "requests" && typeof setView === "function") {
+    state._openingRequest = true;
+    setView("requests");
+    state._openingRequest = false;
+  }
   const data = await api(`${CRM}/service-requests/${requestId}`);
   const r = data.request;
   const terminal = ["RESOLVED", "REJECTED", "CANCELLED"].includes(r.status);
+  const srAlias = r.alias || (r.number ? `SR-${r.number}` : r.service_request_id);
+  const issueLabel = r.catalogue_name || shortRequestType(r.type);
+  const issueCode = r.catalogue_code || r.type || "—";
+  const acctNum = r.account_number ? `#${r.account_number}` : (r.account_id || "—");
   $("#requests-body").innerHTML = `
     <div class="ops-bar" style="margin-bottom:14px">
       <button class="btn btn-secondary btn-sm" type="button" data-sr-back="1">&#8592; Back to Service Requests</button>
-      <div class="btn-row">${badge(r.status)} ${badge(r.workflow_type || "—", r.workflow_type === "STP" ? "ok" : "warn")}</div>
+      <div class="btn-row">
+        ${badge(r.status)}
+        ${badge(r.workflow_type || "—", r.workflow_type === "STP" ? "ok" : "warn")}
+        ${r.account_id ? `<button class="btn btn-secondary btn-sm" type="button" data-open-acct="${esc(r.account_id)}">Open Account ${esc(acctNum)} →</button>` : ""}
+      </div>
     </div>
 
     <div class="card" style="margin-bottom:16px">
       <div class="card-head">
         <div>
-          <h2>Service Request ${r.number ? `#${esc(String(r.number))}` : ""} · ${esc(shortRequestType(r.type))}</h2>
-          <p class="hint">${esc(r.subject || "")}</p>
+          <h2>${esc(srAlias)} · ${esc(issueLabel)}</h2>
+          <p class="hint">${esc(r.catalogue_description || r.subject || "")}</p>
         </div>
-        <span class="mono muted">${esc(r.service_request_id)}</span>
+        <span class="mono muted">${esc(issueCode)}</span>
       </div>
-      <div class="grid grid-4" style="margin-top:8px">
-        <div class="kv"><span class="k">Service Request ID</span><span class="v mono">${r.number ? `#${esc(String(r.number))}` : esc(r.service_request_id)}</span></div>
-        <div class="kv"><span class="k">Category</span><span class="v">${esc(humanize(r.category))}</span></div>
-        <div class="kv"><span class="k">Type</span><span class="v">${esc(shortRequestType(r.type))}</span></div>
+      <div class="grid grid-4" style="gap:10px;margin-top:8px">
+        <div class="kv"><span class="k">Service Request</span><span class="v mono strong">${esc(srAlias)}</span></div>
+        <div class="kv"><span class="k">Account Executed On</span><span class="v mono">${r.account_id ? `<a href="#/support/${esc(r.account_id)}" class="entity-link" data-open-acct="${esc(r.account_id)}">${esc(acctNum)}</a>` : esc(acctNum)}${r.customer_name ? `<br><span class="muted" style="font-size:11.5px;font-family:var(--sans)">${r.account_id ? `<a href="#/support/${esc(r.account_id)}" class="entity-link" data-open-acct="${esc(r.account_id)}">${esc(r.customer_name)}</a>` : esc(r.customer_name)}${r.customer_mobile ? ` · ${esc(r.customer_mobile)}` : ""}</span>` : ""}${r.program_name ? `<br><span class="muted" style="font-size:11px;font-family:var(--sans)"><a href="#/programs" class="entity-link" data-open-program="1">${esc(r.program_name)}</a></span>` : ""}</span></div>
+        <div class="kv"><span class="k">Specific Issue Type</span><span class="v strong">${esc(issueLabel)}<br><span class="muted mono" style="font-size:11px">${esc(issueCode)}</span></span></div>
+        <div class="kv"><span class="k">Category</span><span class="v">${badge(humanize(r.category))}</span></div>
         <div class="kv"><span class="k">Workflow</span><span class="v">${esc(humanize(r.workflow_type || "—"))}</span></div>
-        <div class="kv"><span class="k">Status</span><span class="v">${esc(humanize(r.status))}</span></div>
-        <div class="kv"><span class="k">Priority</span><span class="v">${esc(humanize(r.priority))}</span></div>
-        <div class="kv"><span class="k">Channel</span><span class="v">${esc(humanize(r.channel))}</span></div>
+        <div class="kv"><span class="k">Status</span><span class="v">${badge(r.status)}</span></div>
+        <div class="kv"><span class="k">Priority &amp; Channel</span><span class="v">${esc(humanize(r.priority))} · ${esc(humanize(r.channel))}</span></div>
         <div class="kv"><span class="k">Assigned Team</span><span class="v">${esc(humanize(state.teamNames?.[r.assigned_team_id] || "—"))}</span></div>
-        <div class="kv"><span class="k">Raised By</span><span class="v mono">${esc(r.created_by || "—")}</span></div>
+        <div class="kv"><span class="k">Raised By</span><span class="v mono">${r.created_by && (r.created_by.startsWith("adk.") || r.created_by.startsWith("outbound.")) ? `<a href="#" class="entity-link" data-open-agent="${esc(r.created_by)}">${esc(r.created_by)}</a>` : esc(r.created_by || "—")}</span></div>
         <div class="kv"><span class="k">Created At</span><span class="v">${shortDateTime(r.created_at)}</span></div>
         <div class="kv"><span class="k">SLA Due</span><span class="v">${shortDateTime(r.sla_due_at)}</span></div>
-        <div class="kv"><span class="k">Remarks</span><span class="v">${esc(r.resolution_reason || r.resolution || "—")}</span></div>
+        <div class="kv"><span class="k">Remarks / Resolution</span><span class="v">${esc(r.resolution_reason || r.resolution || "—")}</span></div>
       </div>
-      ${r.description ? `<div class="kv" style="margin-top:12px"><span class="k">Description</span><span class="v">${esc(r.description)}</span></div>` : ""}
-      ${r.parameters ? `<div style="margin-top:12px"><details class="unstop-expand" open><summary>Request Parameters</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(r.parameters, null, 2))}</pre></div></details></div>` : ""}
+      ${r.description ? `<div class="kv" style="margin-top:12px"><span class="k">Issue Details / Description</span><span class="v">${esc(r.description)}</span></div>` : ""}
+      ${r.parameters && Object.keys(r.parameters).length ? `<div style="margin-top:12px"><details class="unhold-expand" open><summary>Request Parameters</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(r.parameters, null, 2))}</pre></div></details></div>` : ""}
+      ${r.response_payload && Object.keys(r.response_payload).length ? `<div style="margin-top:12px"><details class="unhold-expand" open><summary>Execution / Query Result Details</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(r.response_payload, null, 2))}</pre></div></details></div>` : ""}
     </div>
 
     <div class="grid grid-2">
@@ -5484,12 +5491,12 @@ async function openOpsRequestDetail(requestId) {
           <div class="kv"><span class="k">Type</span><span class="v">${esc(shortRequestType(r.type))}</span></div>
           <div class="kv"><span class="k">Workflow</span><span class="v">${esc(humanize(r.workflow_type || "—"))}</span></div>
           <div class="kv"><span class="k">Status</span><span class="v">${esc(humanize(r.status))}</span></div>
-          <div class="kv"><span class="k">Raised By</span><span class="v mono">${esc(r.created_by || "—")}</span></div>
+          <div class="kv"><span class="k">Raised By</span><span class="v mono">${r.created_by && (r.created_by.startsWith("adk.") || r.created_by.startsWith("outbound.")) ? `<a href="#" class="entity-link" data-open-agent="${esc(r.created_by)}">${esc(r.created_by)}</a>` : esc(r.created_by || "—")}</span></div>
           <div class="kv"><span class="k">Created At</span><span class="v">${shortDateTime(r.created_at)}</span></div>
           <div class="kv"><span class="k">SLA Due</span><span class="v">${shortDateTime(r.sla_due_at)}</span></div>
         </div>
         ${r.description ? `<div class="kv" style="margin-top:12px"><span class="k">Description</span><span class="v">${esc(r.description)}</span></div>` : ""}
-        ${r.parameters ? `<div style="margin-top:12px"><details class="unstop-expand" open><summary>Request Parameters</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(r.parameters, null, 2))}</pre></div></details></div>` : ""}
+        ${r.parameters ? `<div style="margin-top:12px"><details class="unhold-expand" open><summary>Request Parameters</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(r.parameters, null, 2))}</pre></div></details></div>` : ""}
       </div>
       <div class="card">
         <div class="card-head"><h2>Timeline &amp; Notes</h2><span class="muted mono">${(data.notes || []).length}</span></div>
@@ -5627,7 +5634,7 @@ function openUserModal(user = null) {
       <div class="field"><label>Full Name</label>
         <input name="full_name" required value="${esc(user?.full_name || "")}" placeholder="e.g. Priya Nair" /></div>
       <div class="field"><label>Email</label>
-        <input name="email" type="email" value="${esc(user?.email || "")}" placeholder="priya@unstop.bank" /></div>
+        <input name="email" type="email" value="${esc(user?.email || "")}" placeholder="priya@unhold.bank" /></div>
       ${isEdit ? `<div class="field"><label>Status</label>
         <select name="status">
           <option value="ACTIVE" ${user.status === "ACTIVE" ? "selected" : ""}>Active</option>

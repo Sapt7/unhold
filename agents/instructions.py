@@ -1,6 +1,6 @@
 """Dynamic program-scoped instruction compiler for Google ADK agents.
 
-Compiles live program policies from Unstop Core CMS (FEE, LOAN, BILL,
+Compiles live program policies from Unhold Core CMS (FEE, LOAN, BILL,
 DELINQUENCY, SERVICE_REQUEST, CAMPAIGN) into structured instructions so
 changing a policy in the Simulator immediately updates agent behavior.
 """
@@ -41,6 +41,32 @@ def build_program_policy_brief(account_id: str) -> str:
         for p in sr_policies:
             lines.append(brief_for(p.policy_category, p.rules or {},
                                    policy_name=p.policy_name, policy_code=p.policy_code)["text"])
+            lines.append("")
+
+        # Compile active deterministic FEE policies so the agent can explain any charge basis
+        # AND proactively disclose applicable service fees upfront before confirming paid services.
+        fee_policies = engine.with_category(acc.program_id, "FEE")
+        if fee_policies:
+            gst_pct = ((prog.gst_bp if prog else 1800) / 100.0)
+            lines.append("PROGRAM FEES & UPFRONT DISCLOSURE SCHEDULE (DISCLOSE APPLICABLE FEE + GST BEFORE CONFIRMING PAID SERVICES):")
+            for fp in fee_policies:
+                r = fp.rules or {}
+                method = str(r.get("method") or r.get("calculation_method") or "").upper()
+                if method == "FLAT" or r.get("amount_paise") is not None or r.get("flat_amount_paise") is not None:
+                    amt = r.get("amount_paise") if r.get("amount_paise") is not None else r.get("flat_amount_paise", 0)
+                    desc = f"Flat INR {int(amt) / 100:,.2f} + {gst_pct:.0f}% GST"
+                elif method == "PERCENTAGE" or r.get("rate_bp") is not None or r.get("percentage_bp") is not None:
+                    bp = r.get("rate_bp") if r.get("rate_bp") is not None else r.get("percentage_bp", 0)
+                    desc = f"{float(bp) / 100:.2f}% + {gst_pct:.0f}% GST"
+                elif method == "SLAB" or r.get("slabs"):
+                    desc = f"Slab-based ({len(r.get('slabs') or [])} tiers) + {gst_pct:.0f}% GST"
+                elif r.get("monthly_rate_bp") or r.get("annual_rate_bp") or r.get("apr_bp"):
+                    m_bp = r.get("monthly_rate_bp")
+                    a_bp = r.get("annual_rate_bp") or r.get("apr_bp")
+                    desc = (f"{float(m_bp)/100:.2f}%/mo" if m_bp else "") + (f" ({float(a_bp)/100:.2f}% APR)" if a_bp else "") + f" + {gst_pct:.0f}% GST"
+                else:
+                    desc = f"Active fee policy + {gst_pct:.0f}% GST"
+                lines.append(f"- {fp.policy_code} ({fp.policy_name}): {desc}")
             lines.append("")
 
         camp_policies = engine.with_category(acc.program_id, "CAMPAIGN")
@@ -141,6 +167,19 @@ def build_outbound_task_brief(task_id: str) -> str:
                 + (f" | Rate {o.rate_pct_annual}% a year" if o.rate_pct_annual else "")
                 + (f"\nTenure options: {terms['tenure_options']} months"
                    if terms.get("tenure_options") else ""))
+        if t.campaign_type == "NSTP_RESOLUTION_FOLLOWUP":
+            from cms.models import ServiceRequest
+
+            sr = session.get(ServiceRequest, t.reference_id) if t.reference_id else None
+            sr_alias = f"SR-{sr.request_number}" if sr and sr.request_number else (t.reference_id or "—")
+            decision = "APPROVED" if (sr and sr.service_request_status == "RESOLVED") else "REJECTED"
+            return head + (
+                f"Service Request: {sr_alias} ({sr.catalogue_code if sr else 'NSTP_REQUEST'})\n"
+                f"Decision: {decision}\n"
+                f"Remarks: {(sr.resolution_reason or sr.resolution or '—') if sr else '—'}\n"
+                + (f"Follow-up Guidance: {t.outcome_summary}\n" if t.outcome_summary else "")
+                + "Inform the customer warmly in their preferred language about this decision and any next steps."
+            )
         return head + (
             f"Bucket: {t.delinquency_bucket} | DPD: {t.dpd} | Amount Due: INR {t.amount_due_paise / 100:,.2f}\n"
             f"OTS Eligible: {t.ots_eligible}")
@@ -158,16 +197,32 @@ def make_dynamic_instruction(role_header: str):
         parts = [role_header]
         if is_live_voice:
             parts.append(
-                "\n--- VOICE & ACCENT ---\n"
-                "Speak strictly in a natural, warm, professional Indian English accent "
-                "(like an Indian banking support specialist from Bengaluru or Mumbai) — "
-                "never use an American, British, or Australian accent. "
-                "Pronounce Indian names and currency naturally in Indian English "
-                "(e.g., 'rupees 12,450', 'lakhs', 'thousands'). "
-                "If the customer speaks in Hindi or Hinglish, respond naturally in Hindi or Hinglish with an authentic Indian accent."
+                "\n--- VOICE, ACCENT & STRICT LANGUAGE MIRRORING ---\n"
+                "1. STRICT LANGUAGE MIRRORING (CRITICAL): ALWAYS speak in the EXACT language the caller is speaking "
+                "(Hindi, Hinglish, Indian English, Marathi, Tamil, Telugu, Kannada, Bengali, Gujarati, etc.). "
+                "NEVER switch into English just because tool results, fee schedules, or policy rules are returned "
+                "in English JSON — ALWAYS translate and explain fees, levy bases, numbers, and next steps naturally "
+                "in the caller's spoken language. Only switch languages if the caller themselves switches.\n"
+                "2. ACCENT: Sound like a warm, professional Indian banking support specialist. In English, "
+                "use a natural Indian English accent (never American, British or Australian) and "
+                "say amounts the Indian way ('rupees 12,450', 'lakhs'). In any other language, "
+                "speak it the way a native speaker from that region would."
             )
+        from agents.multilingual import instruction as _language_instruction
+
+        parts.append(_language_instruction(state.get("language")))
         if account_id:
             parts.append(f"\nACTIVE ACCOUNT_ID: {account_id}")
+        init_kba = state.get("initial_kba_question")
+        if isinstance(init_kba, dict) and init_kba.get("question_key") and init_kba.get("question_prompt"):
+            parts.append(
+                "\n--- PRE-SELECTED FIRST SECURITY QUESTION (ASK IMMEDIATELY) ---\n"
+                f"question_key: {init_kba['question_key']}\n"
+                f"question_prompt: {init_kba['question_prompt']}\n"
+                "Ask this exact security question immediately in your opening greeting WITHOUT calling "
+                "`get_caller_security_question` first. When the caller answers (or says they don't remember), "
+                f"call `verify_caller_security_answer(account_id, '{init_kba['question_key']}', customer_answer)`."
+            )
         if policy_brief:
             parts.append(f"\n--- PROGRAM POLICIES ---\n{policy_brief}")
         if task_brief:

@@ -165,6 +165,8 @@ class Customer(Base, TimestampMixin):
     customer_annual_income_paise: Mapped[int | None] = mapped_column(BigPaise)
     customer_mobile_number: Mapped[str] = mapped_column(String(15), nullable=False)
     customer_email_id: Mapped[str | None] = mapped_column(String(120))
+    # Language the agents open calls and chats in (cms.domain.languages code).
+    customer_preferred_language: Mapped[str | None] = mapped_column(String(16))
     customer_nationality: Mapped[str | None] = mapped_column(String(40), default="INDIAN")
     customer_kyc_status: Mapped[str] = mapped_column(String(20), default="ACTIVE",
                                                      nullable=False)
@@ -1213,6 +1215,18 @@ class VoiceSession(Base, TimestampMixin):
     low_confidence_turns: Mapped[int] = mapped_column(Integer, default=0)
     #: Set when the caller showed a bereavement or vulnerability signal.
     care_flag: Mapped[str | None] = mapped_column(String(24))
+    language: Mapped[str | None] = mapped_column(String(16))
+    #: Agent-assessed overall mood of the call (POSITIVE, CALM, NEUTRAL, FRUSTRATED, DISTRESSED).
+    overall_mood: Mapped[str | None] = mapped_column(String(24))
+    #: Agent-assessed customer satisfaction score (1-5) and short rationale.
+    agent_csat_score: Mapped[int | None] = mapped_column(Integer)
+    agent_csat_rationale: Mapped[str | None] = mapped_column(String(400))
+    #: Human QA evaluator rating (1-5), verdict (PASS | NEEDS_COACHING | FAIL), and coaching notes.
+    human_eval_rating: Mapped[int | None] = mapped_column(Integer)
+    human_eval_verdict: Mapped[str | None] = mapped_column(String(24))
+    human_eval_notes: Mapped[str | None] = mapped_column(String(1000))
+    human_evaluated_by: Mapped[str | None] = mapped_column(String(64))
+    human_evaluated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class OutboundCampaignTask(Base, TimestampMixin):
@@ -1264,6 +1278,8 @@ class VoiceAction(Base, TimestampMixin):
     operation_id: Mapped[str | None] = mapped_column(String(40), index=True)
     #: How sure the agent was of the turn that produced this action.
     confidence_pct: Mapped[int | None] = mapped_column(Integer)
+    #: Which specialist agent executed this delegated action (e.g. adk.query_specialist).
+    specialist_agent_code: Mapped[str | None] = mapped_column(String(48))
 
 
 class RecentAccountView(Base, TimestampMixin):
@@ -1454,7 +1470,7 @@ class ServiceRequestNote(Base):
 
 
 # ---------------------------------------------------------------------------
-# Event Outbox (CMS -> Unstop at-least-once event stream)
+# Event Outbox (CMS -> Unhold at-least-once event stream)
 # ---------------------------------------------------------------------------
 class EventOutbox(Base, TimestampMixin):
     __tablename__ = "event_outbox"

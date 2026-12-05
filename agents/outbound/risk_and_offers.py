@@ -27,17 +27,17 @@ from agents.tools import (
 
 AGENT_META = {
     "FRAUD_ALERT": (
-        "outbound.fraud", "Unstop Unusual Spend Agent",
+        "outbound.fraud", "Unhold Unusual Spend Agent",
         "Outbound agent confirming purchases that are out of character for the customer",
         ["FRAUD_ALERT", "CARD_BLOCK", "FRAUD"],
     ),
     "CARD_ACTIVATION": (
-        "outbound.activation", "Unstop Card Activation Agent",
+        "outbound.activation", "Unhold Card Activation Agent",
         "Outbound agent helping customers activate a card that was issued but not used",
         ["CARD_ACTIVATION"],
     ),
     "OFFER_INTIMATION": (
-        "outbound.offers", "Unstop Offers Agent",
+        "outbound.offers", "Unhold Offers Agent",
         "Outbound agent telling customers about pre-approved offers and booking accepted ones",
         ["OFFER_INTIMATION", "LIMIT_INCREASE", "LOAN_CONVERSION", "PERSONAL_LOAN"],
     ),
@@ -49,7 +49,7 @@ def build_fraud_alert_agent(*, model: str | None = None) -> LlmAgent:
         name="fraud_alert_agent", model=model or ADK_TEXT_MODEL,
         description="Outbound agent confirming an out-of-character transaction.",
         instruction=make_dynamic_instruction(
-            "You are Unstop's Outbound Unusual Spend Agent.\n"
+            "You are Unhold's Outbound Unusual Spend Agent.\n"
             "1. Read out the merchant, amount and time of the flagged transaction from the task "
             "context and ask whether the customer made it.\n"
             "2. Never ask for a PIN, CVV, OTP, password or full card number.\n"
@@ -67,7 +67,7 @@ def build_card_activation_agent(*, model: str | None = None) -> LlmAgent:
         name="card_activation_agent", model=model or ADK_TEXT_MODEL,
         description="Outbound agent activating a card that was issued but not activated.",
         instruction=make_dynamic_instruction(
-            "You are Unstop's Outbound Card Activation Agent.\n"
+            "You are Unhold's Outbound Card Activation Agent.\n"
             "1. Ask whether the customer has received the card ending in the digits in the task "
             "context.\n"
             "2. If they have it and want to use it, call `activate_card_on_call` with the "
@@ -84,7 +84,7 @@ def build_offer_agent(*, model: str | None = None) -> LlmAgent:
         name="offer_agent", model=model or ADK_TEXT_MODEL,
         description="Outbound agent explaining a pre-approved offer and booking it on a yes.",
         instruction=make_dynamic_instruction(
-            "You are Unstop's Outbound Offers Agent.\n"
+            "You are Unhold's Outbound Offers Agent.\n"
             "1. Explain the offer in the task context in one or two sentences: what it is, the "
             "amount, the rate or tenure if any, and until when it is open.\n"
             "2. Call `accept_offer` only after a clear yes. For EMI offers ask which of the "

@@ -1,4 +1,4 @@
-"""Google ADK FunctionTools wrapping Unstop Core CMS via CmsGateway.
+"""Google ADK FunctionTools wrapping Unhold Core CMS via CmsGateway.
 
 Security & Reliability guarantees:
 - Safe JSON parsing (`_parse_json_params`) so malformed LLM tool inputs return
@@ -14,6 +14,8 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import random
+import re
 from datetime import date
 from typing import Any
 
@@ -29,11 +31,370 @@ CURRENT_AGENT_CODE: contextvars.ContextVar[str] = contextvars.ContextVar(
 CURRENT_CALLER_VERIFIED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "CURRENT_CALLER_VERIFIED", default=False
 )
+#: When True (live inbound voice calls authenticated by phone number), account tools
+#: are blocked until the caller passes randomized KBA security verification.
+CURRENT_LIVE_KBA_REQUIRED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "CURRENT_LIVE_KBA_REQUIRED", default=False
+)
 #: The account this call is about. Tools refuse any other: the model chooses the
 #: arguments, so a caller must not be able to talk it onto someone else's account.
 CURRENT_ACCOUNT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "CURRENT_ACCOUNT_ID", default=None
 )
+
+
+def _format_inr(paise: int | float) -> str:
+    """Format an integer paise amount as an Indian-grouped INR string.
+
+    Examples:
+      3407648 -> 'INR 34,076.48'
+      10000000 -> 'INR 1,00,000'
+      -250000 -> '-INR 2,500'
+    """
+    neg = paise < 0
+    abs_paise = int(round(abs(float(paise))))
+    rupees, rem = divmod(abs_paise, 100)
+    s = str(rupees)
+    if len(s) > 3:
+        last3 = s[-3:]
+        rest = s[:-3]
+        groups = []
+        while len(rest) > 2:
+            groups.append(rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            groups.append(rest)
+        grouped = ",".join(reversed(groups)) + "," + last3
+    else:
+        grouped = s
+    body = f"INR {grouped}.{rem:02d}" if rem else f"INR {grouped}"
+    return f"-{body}" if neg else body
+
+
+def _humanize_inr_payload(obj: Any) -> Any:
+    """Recursively replace every `*_paise` field with a human-readable `*_inr` field.
+
+    Prevents real-time voice models from misreading integer paise values (e.g.
+    `3407648` paise = ₹34,076.48) as lakhs (`34,07,648`).
+    """
+    if isinstance(obj, list):
+        return [_humanize_inr_payload(item) for item in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and k.endswith("_paise") and isinstance(v, (int, float)) and not isinstance(v, bool):
+                inr_key = k[:-6] + "_inr"
+                out[inr_key] = _format_inr(v)
+            else:
+                out[k] = _humanize_inr_payload(v)
+        return out
+    return obj
+
+
+# ---------------------------------------------------------------------------
+# Randomized Knowledge-Based Authentication (KBA) for Live Voice Calls
+# ---------------------------------------------------------------------------
+_KBA_SESSIONS: dict[str, dict[str, Any]] = {}
+_ACTIVE_KBA_BY_ACCOUNT: dict[str, str] = {}
+
+_KBA_PROMPTS = {
+    "father_name": "Could you please confirm your father's name?",
+    "mother_name": "Could you please confirm your mother's name?",
+    "delivery_pincode": "Could you please confirm the 6-digit PIN code of your delivery or current address?",
+    "permanent_pincode": "Could you please confirm the 6-digit PIN code of your permanent address?",
+}
+
+_SPOKEN_DIGITS = {
+    "zero": "0", "oh": "0", "o": "0", "shunya": "0",
+    "one": "1", "ek": "1", "two": "2", "do": "2", "three": "3", "teen": "3",
+    "four": "4", "char": "4", "five": "5", "paanch": "5", "panch": "5",
+    "six": "6", "chhe": "6", "che": "6", "seven": "7", "saat": "7",
+    "eight": "8", "aath": "8", "nine": "9", "nau": "9",
+}
+
+
+def _kba_session_key(account_id: str) -> str:
+    sid = CURRENT_VOICE_SESSION_ID.get()
+    if sid:
+        return sid
+    active = _ACTIVE_KBA_BY_ACCOUNT.get(account_id)
+    return active or f"acct:{account_id}"
+
+
+def init_kba_session(
+    session_id: str,
+    account_id: str,
+    *,
+    required: bool,
+    verified: bool = False,
+) -> dict[str, Any] | None:
+    """Initialize process-level KBA state for a live voice session (thread-safe across ADK tool threads)."""
+    facts = _load_kba_facts(account_id)
+    order = list(facts.keys())
+    random.shuffle(order)
+    st = {
+        "account_id": account_id,
+        "required": bool(required),
+        "verified": bool(verified) or (not required) or (len(order) == 0),
+        "facts": facts,
+        "order": order,
+        "index": 0,
+        "failed_keys": [],
+    }
+    _KBA_SESSIONS[session_id] = st
+    _ACTIVE_KBA_BY_ACCOUNT[account_id] = session_id
+    if st["verified"] or not order:
+        return None
+    qkey = order[0]
+    return {
+        "ok": True,
+        "verified": False,
+        "question_key": qkey,
+        "question_prompt": _KBA_PROMPTS[qkey],
+        "attempt": 1,
+        "remaining_fallback_questions": len(order) - 1,
+    }
+
+
+def _load_kba_facts(account_id: str) -> dict[str, str]:
+    from sqlalchemy import select
+    from cms.core.db import session_scope
+    from cms.models import Account, Customer, CustomerAddress
+
+    with session_scope() as session:
+        acc = session.get(Account, account_id)
+        if not acc:
+            return {}
+        cust = session.get(Customer, acc.customer_id)
+        if not cust:
+            return {}
+        facts: dict[str, str] = {}
+        if cust.customer_father_name and cust.customer_father_name.strip():
+            facts["father_name"] = cust.customer_father_name.strip()
+        if cust.customer_mother_name and cust.customer_mother_name.strip():
+            facts["mother_name"] = cust.customer_mother_name.strip()
+        addrs = list(session.scalars(
+            select(CustomerAddress).where(CustomerAddress.customer_id == cust.customer_id)
+        ))
+        for addr in addrs:
+            pin = (addr.customer_address_pincode or "").strip()
+            if not pin:
+                continue
+            atype = (addr.customer_address_type or "").upper()
+            if atype == "PERMANENT":
+                facts["permanent_pincode"] = pin
+            elif atype in ("CURRENT", "DELIVERY", "COMMUNICATION", "TEMPORARY"):
+                facts["delivery_pincode"] = pin
+        return facts
+
+
+def _ensure_kba_state(account_id: str) -> dict[str, Any]:
+    skey = _kba_session_key(account_id)
+    st = _KBA_SESSIONS.get(skey)
+    if st and st.get("account_id") == account_id:
+        return st
+    facts = _load_kba_facts(account_id)
+    order = list(facts.keys())
+    random.shuffle(order)
+    st = {
+        "account_id": account_id,
+        "facts": facts,
+        "order": order,
+        "index": 0,
+        "verified": False,
+        "failed_keys": [],
+    }
+    _KBA_SESSIONS[skey] = st
+    return st
+
+
+def _clear_kba_state(session_id: str | None) -> None:
+    if session_id:
+        st = _KBA_SESSIONS.pop(session_id, None)
+        if st and _ACTIVE_KBA_BY_ACCOUNT.get(st.get("account_id", "")) == session_id:
+            _ACTIVE_KBA_BY_ACCOUNT.pop(st["account_id"], None)
+
+
+def _require_kba_verified(account_id: str | None = None) -> dict[str, Any] | None:
+    sid = CURRENT_VOICE_SESSION_ID.get() or (_ACTIVE_KBA_BY_ACCOUNT.get(account_id or "") if account_id else None)
+    st = _KBA_SESSIONS.get(sid) if sid else None
+    if st is not None:
+        if st.get("required") and not st.get("verified"):
+            return {
+                "ok": False,
+                "error": "CALLER_NOT_VERIFIED",
+                "message": (
+                    "Caller has not completed security verification yet. "
+                    "Ask the security question and call `verify_caller_security_answer` BEFORE answering any account query or request."
+                ),
+            }
+        return None
+    if CURRENT_LIVE_KBA_REQUIRED.get() and not CURRENT_CALLER_VERIFIED.get():
+        return {
+            "ok": False,
+            "error": "CALLER_NOT_VERIFIED",
+            "message": (
+                "Caller has not completed security verification yet. "
+                "Call `get_caller_security_question` to ask a randomized security question "
+                "and `verify_caller_security_answer` to verify before sharing account details."
+            ),
+        }
+    return None
+
+
+def _extract_spoken_digits(text: str) -> str:
+    """Extract digits from both numeric strings ('110 003') and spoken words ('double one zero zero zero three')."""
+    raw_digits = re.sub(r"\D+", "", text)
+    if len(raw_digits) >= 6:
+        return raw_digits
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    out: list[str] = []
+    mult = 1
+    for tok in tokens:
+        if tok == "double":
+            mult = 2
+            continue
+        if tok == "triple":
+            mult = 3
+            continue
+        if tok.isdigit():
+            out.append(tok * mult)
+            mult = 1
+        elif tok in _SPOKEN_DIGITS:
+            out.append(_SPOKEN_DIGITS[tok] * mult)
+            mult = 1
+        else:
+            mult = 1
+    return "".join(out)
+
+
+def _kba_answer_matches(question_key: str, expected: str, provided: str) -> bool:
+    exp = (expected or "").strip().lower()
+    got = (provided or "").strip().lower()
+    if not exp or not got:
+        return False
+    if question_key.endswith("_pincode"):
+        exp_digits = re.sub(r"\D+", "", exp)
+        got_digits = _extract_spoken_digits(got)
+        return bool(exp_digits) and (exp_digits == got_digits or exp_digits in got_digits)
+    # Name comparison: exact match, full containment, or matching first/primary token (>= 3 chars)
+    exp_clean = re.sub(r"[^a-z\s]", "", exp).strip()
+    got_clean = re.sub(r"[^a-z\s]", "", got).strip()
+    if not got_clean:
+        return False
+    if exp_clean == got_clean or exp_clean in got_clean:
+        return True
+    exp_tokens = [t for t in exp_clean.split() if len(t) >= 3]
+    got_tokens = [t for t in got_clean.split() if len(t) >= 3]
+    return bool(exp_tokens and got_tokens and exp_tokens[0] in got_tokens)
+
+
+def get_caller_security_question(account_id: str) -> dict[str, Any]:
+    """Fetch the next randomized KBA security question (father's name, mother's name,
+    delivery PIN code, or permanent PIN code) to verify the caller's identity."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
+    if CURRENT_CALLER_VERIFIED.get():
+        return {"ok": True, "verified": True, "message": "Caller is already verified."}
+    st = _ensure_kba_state(account_id)
+    if st["verified"]:
+        CURRENT_CALLER_VERIFIED.set(True)
+        return {"ok": True, "verified": True, "message": "Caller is already verified."}
+    order = st["order"]
+    idx = st["index"]
+    if not order or idx >= len(order):
+        return {
+            "ok": False,
+            "verified": False,
+            "locked": True,
+            "message": "No remaining security questions available. Politely offer to escalate to a human specialist.",
+        }
+    qkey = order[idx]
+    return {
+        "ok": True,
+        "verified": False,
+        "question_key": qkey,
+        "question_prompt": _KBA_PROMPTS[qkey],
+        "attempt": idx + 1,
+        "remaining_fallback_questions": len(order) - idx - 1,
+    }
+
+
+def verify_caller_security_answer(
+    account_id: str,
+    question_key: str,
+    customer_answer: str,
+) -> dict[str, Any]:
+    """Verify the customer's spoken answer to the current KBA security question.
+    If incorrect or unknown, automatically returns the next randomized fallback question."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
+    st = _ensure_kba_state(account_id)
+    if st["verified"] or CURRENT_CALLER_VERIFIED.get():
+        st["verified"] = True
+        CURRENT_CALLER_VERIFIED.set(True)
+        return {"ok": True, "verified": True, "message": "Caller is already verified."}
+
+    qkey = (question_key or "").strip().lower()
+    if qkey not in st["facts"] and st["index"] < len(st["order"]):
+        qkey = st["order"][st["index"]]
+    expected = st["facts"].get(qkey, "")
+    if _kba_answer_matches(qkey, expected, customer_answer):
+        st["verified"] = True
+        CURRENT_CALLER_VERIFIED.set(True)
+        DEFAULT_GATEWAY.record_voice_action(
+            CURRENT_VOICE_SESSION_ID.get(),
+            action_type="AUTH",
+            reference_type="ACCOUNT",
+            reference_id=account_id,
+            description=f"Caller verified via KBA ({qkey})",
+            specialist_agent_code="adk.inbound",
+        )
+        return {
+            "ok": True,
+            "verified": True,
+            "verified_by": qkey,
+            "message": "Caller identity verified! You may now answer account queries and process service requests.",
+        }
+
+    # Incorrect or customer couldn't recall -> advance to next randomized fallback question
+    if qkey not in st["failed_keys"]:
+        st["failed_keys"].append(qkey)
+    st["index"] += 1
+    if st["index"] < len(st["order"]):
+        next_key = st["order"][st["index"]]
+        return {
+            "ok": False,
+            "verified": False,
+            "locked": False,
+            "message": (
+                "That did not match our records (or the caller could not recall). "
+                "Reassure them politely and ask the fallback security question below."
+            ),
+            "next_question_key": next_key,
+            "next_question_prompt": _KBA_PROMPTS[next_key],
+            "remaining_fallback_questions": len(st["order"]) - st["index"] - 1,
+        }
+
+    DEFAULT_GATEWAY.record_voice_action(
+        CURRENT_VOICE_SESSION_ID.get(),
+        action_type="AUTH_FAILED",
+        reference_type="ACCOUNT",
+        reference_id=account_id,
+        description=f"Caller failed all KBA questions ({', '.join(st['failed_keys'])})",
+    )
+    return {
+        "ok": False,
+        "verified": False,
+        "locked": True,
+        "message": (
+            "Caller could not verify any of the security questions. "
+            "Politely inform them that for security reasons you cannot access account details, "
+            "and offer to connect them with a human specialist."
+        ),
+    }
 
 
 #: Set for one turn by the runtime: LOW_CONFIDENCE or CUSTOMER_NEEDS_CARE.
@@ -110,6 +471,9 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
     denied = _other_account(account_id)
     if denied:
         return denied
+    unverified = _require_kba_verified(account_id)
+    if unverified:
+        return unverified
     try:
         view = DEFAULT_GATEWAY.get_account_view(account_id)
         acc = view.get("account")
@@ -166,7 +530,7 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
             }
             for b in bills_raw[:5]
         ]
-        return {
+        return _humanize_inr_payload({
             "ok": True,
             "account_id": account_id,
             "status": status,
@@ -182,7 +546,7 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
                 b if isinstance(b, dict) else {"alias": getattr(b, "block_code_alias_name", None)}
                 for b in (view.get("block_codes") or [])
             ],
-        }
+        })
     except ApiError as exc:
         return {"ok": False, "error": exc.code, "message": exc.message}
 
@@ -196,6 +560,9 @@ def answer_customer_query(
     denied = _other_account(account_id)
     if denied:
         return denied
+    unverified = _require_kba_verified(account_id)
+    if unverified:
+        return unverified
     params, err = _parse_json_params(parameters_json)
     if err:
         return err
@@ -211,9 +578,10 @@ def answer_customer_query(
             action_type="QUERY",
             reference_type="SERVICE_REQUEST",
             reference_id=res.get("service_request_id"),
-            description=f"Answered query {query_code.upper()}",
+            description=f"Query Specialist answered {query_code.upper()} ({res.get('sr_alias') or ''})".strip(),
+            specialist_agent_code="adk.query_specialist",
         )
-        return {"ok": True, **res}
+        return _humanize_inr_payload({"ok": True, "delegated_to": "Unhold Query Specialist", **res})
     except ApiError as exc:
         return {"ok": False, "error": exc.code, "message": exc.message}
 
@@ -228,12 +596,15 @@ def list_waivable_transactions(
     denied = _other_account(account_id)
     if denied:
         return denied
+    unverified = _require_kba_verified(account_id)
+    if unverified:
+        return unverified
     try:
         res = DEFAULT_GATEWAY.list_waivable_transactions(
             account_id,
             fee_type=fee_type.upper() if fee_type else None,
         )
-        return {"ok": True, **res}
+        return _humanize_inr_payload({"ok": True, **res})
     except ApiError as exc:
         return {"ok": False, "error": exc.code, "message": exc.message}
 
@@ -249,6 +620,9 @@ def check_permissible_policy(
     denied = _other_account(account_id)
     if denied:
         return denied
+    unverified = _require_kba_verified(account_id)
+    if unverified:
+        return unverified
     try:
         res = DEFAULT_GATEWAY.evaluate_sr_policy(
             account_id,
@@ -257,7 +631,7 @@ def check_permissible_policy(
             fee_charge_id=fee_charge_id or None,
             requested_amount_paise=requested_amount_paise if requested_amount_paise > 0 else None,
         )
-        return {"ok": True, **res}
+        return _humanize_inr_payload({"ok": True, **res})
     except ApiError as exc:
         return {"ok": False, "error": exc.code, "message": exc.message}
 
@@ -274,6 +648,9 @@ def log_service_request(
     denied = _other_account(account_id)
     if denied:
         return denied
+    unverified = _require_kba_verified(account_id)
+    if unverified:
+        return unverified
     sr_code = service_request_code.upper()
     from cms.services.sr_policy import POLICY_FREE_CODES as _protective_codes
 
@@ -284,6 +661,11 @@ def log_service_request(
     if err:
         return err
     params = dict(params or {})
+    if "amount_inr" in params and "amount_paise" not in params:
+        try:
+            params["amount_paise"] = int(round(float(params.pop("amount_inr")) * 100))
+        except (TypeError, ValueError):
+            pass
     params.setdefault("reason", reason[:1000])
     if fee_policy_code:
         params.setdefault("fee_policy_code", fee_policy_code.upper())
@@ -411,10 +793,11 @@ def log_service_request(
             action_type="SERVICE_REQUEST",
             reference_type="SERVICE_REQUEST",
             reference_id=sr["service_request_id"],
-            description=f"{sr_code} ({sr['status']}): {reason}",
+            description=f"Support Specialist logged {sr_code} ({sr['status']}, {sr.get('sr_alias') or ''}): {reason}",
             amount_paise=requested_amount_paise,
+            specialist_agent_code="adk.support_specialist",
         )
-        return {"ok": True, "logged": True, **sr, "evaluation": evaluation}
+        return {"ok": True, "logged": True, "delegated_to": "Unhold Support Specialist", **sr, "evaluation": evaluation}
     except ApiError as exc:
         return {"ok": False, "logged": False, "error": exc.code, "message": exc.message}
 
@@ -433,6 +816,9 @@ def log_complaint_or_dispute(
     denied = _other_account(account_id)
     if denied:
         return denied
+    unverified = _require_kba_verified(account_id)
+    if unverified:
+        return unverified
     code = complaint_code.upper()
     params: dict[str, Any] = {"reason": reason[:1000]}
     if entry_id:
@@ -459,11 +845,12 @@ def log_complaint_or_dispute(
         )
         DEFAULT_GATEWAY.record_voice_action(
             CURRENT_VOICE_SESSION_ID.get(),
-            action_type="SERVICE_REQUEST",
+            action_type="COMPLAINT",
             reference_type="SERVICE_REQUEST",
             reference_id=sr["service_request_id"],
-            description=f"Complaint {code}: {reason}",
+            description=f"Complaint Specialist logged {code} ({sr.get('sr_alias') or ''}): {reason}",
             amount_paise=amount_paise,
+            specialist_agent_code="adk.complaint_specialist",
         )
         return {"ok": True, "logged": True, **sr}
     except ApiError as exc:
@@ -700,6 +1087,28 @@ def decline_offer(task_id: str, reason: str = "") -> dict[str, Any]:
         lambda r: ("OFFER", "OFFER", r.get("offer_id"), f"Offer declined: {r.get('headline')}",
                    0),
         protective=True)
+
+
+def set_preferred_language(account_id: str, language: str) -> dict[str, Any]:
+    """Save the language the customer wants calls and chats in.
+
+    Call this only when the customer asks to always be spoken to in a language.
+    language is one of: English, Hindi, Hinglish, Punjabi, Haryanvi, Marathi,
+    Bengali, Tamil, Kannada, Telugu (a name or code such as "ta").
+    """
+    denied = _other_account(account_id)
+    if denied:
+        return denied
+    try:
+        res = DEFAULT_GATEWAY.set_preferred_language(account_id, language,
+                                                     CURRENT_AGENT_CODE.get())
+    except ApiError as exc:
+        return {"ok": False, "error": exc.code, "message": exc.message}
+    DEFAULT_GATEWAY.record_voice_action(
+        CURRENT_VOICE_SESSION_ID.get(), action_type="PREFERENCE",
+        reference_type="CUSTOMER", reference_id=account_id,
+        description=f"Preferred language set to {res['label']}")
+    return {"ok": True, **res}
 
 
 def flag_customer_vulnerability(account_id: str, signal_type: str, evidence: str,

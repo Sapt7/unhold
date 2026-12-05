@@ -92,13 +92,22 @@ function go(view) { setView(view); }
 
 const VIEW_LOADERS = {
   home: () => renderHome(),
-  requests: () => loadRequests(),
+  requests: () => {
+    if (state._openingRequest) return;
+    state.selectedRequestId = null;
+    loadRequests();
+  },
   batch: () => { state.selectedDayType = null; renderBatch(); },
   simulator: () => renderSimulator(),
   programs: () => { if (!state.actorSwitching) state.selectedProgramId = null; renderPrograms(); },
   policies: () => { if (!state.actorSwitching) state.selectedPolicyId = null; renderPolicies(); },
+  "agent-policies": () => renderAgentPolicies(),
   agents: () => renderAgents(),
-  calls: () => renderCalls(),
+  calls: () => {
+    if (state._openingCall) return;
+    state.selectedCallId = null;
+    renderCalls();
+  },
   footprint: () => renderFootprint(),
   blocks: () => renderBlocks(),
   collections: () => { if (!state.actorSwitching) state.colAccount = null; renderCollections(); },
@@ -177,7 +186,7 @@ function renderCrumbs() {
   parts.push(tail ? `<a href="#/${esc(state.view)}" data-crumb-root="1">${esc(label)}</a>` : `<span class="here">${esc(label)}</span>`);
   if (tail) parts.push(`<span class="here">${esc(tail)}</span>`);
   host.innerHTML = parts.join(`<span class="sep">/</span>`);
-  document.title = `${tail || label} — Unstop`;
+  document.title = `${tail || label} — Unhold`;
 }
 
 function showDenied(view) {
@@ -379,7 +388,7 @@ $("#rail-toggle")?.addEventListener("click", () => {
   const narrow = window.matchMedia("(max-width: 1280px)").matches;
   const collapsedNow = root.dataset.rail === "collapsed" || (narrow && root.dataset.rail !== "expanded");
   root.dataset.rail = collapsedNow ? "expanded" : "collapsed";
-  try { localStorage.setItem("unstop.rail", root.dataset.rail); } catch { /* ignore */ }
+  try { localStorage.setItem("unhold.rail", root.dataset.rail); } catch { /* ignore */ }
 });
 
 function applyThemeIcon() {
@@ -391,7 +400,7 @@ function applyThemeIcon() {
 function toggleTheme() {
   const root = document.documentElement;
   root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
-  try { localStorage.setItem("unstop.theme", root.dataset.theme); } catch { /* ignore */ }
+  try { localStorage.setItem("unhold.theme", root.dataset.theme); } catch { /* ignore */ }
   applyThemeIcon();
 }
 $("#theme-toggle")?.addEventListener("click", toggleTheme);
@@ -703,8 +712,8 @@ function showOperationModal(ev) {
       <div class="kv"><span class="k">Operation ID</span><span class="v mono">${esc(ev.operation_id)}</span></div>
       <div class="kv"><span class="k">Status</span><span class="v">${badge(ev.status)}</span></div>
     </div>
-    <details class="unstop-expand" open><summary>Input</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(ev.payload || {}, null, 2))}</pre></div></details>
-    <details class="unstop-expand"><summary>Result</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(ev.result || {}, null, 2))}</pre></div></details>`);
+    <details class="unhold-expand" open><summary>Input</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(ev.payload || {}, null, 2))}</pre></div></details>
+    <details class="unhold-expand"><summary>Result</summary><div class="expand-body"><pre class="code-block">${esc(JSON.stringify(ev.result || {}, null, 2))}</pre></div></details>`);
 }
 
 $("#activity-open")?.addEventListener("click", openDrawer);

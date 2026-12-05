@@ -22,8 +22,12 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
+
+from agents import multilingual
+from cms.domain import languages
 
 MIN_CONFIDENCE = int(os.getenv("CMS_AGENT_MIN_CONFIDENCE", "60") or 60)
 ESCALATE_AFTER_LOW_TURNS = 2
@@ -61,6 +65,9 @@ _COMPILED = [(t, sev, [re.compile(p, re.IGNORECASE) for p in pats]) for t, sev, 
 _UNCERTAIN = re.compile(
     r"\b(?:not sure|maybe|i think|i guess|don'?t know|do not know|no idea|whatever|"
     r"i forgot|can'?t remember|huh|pardon|umm+|uhh*|hmm+)\b|\bwhat\?|\bsorry\?", re.IGNORECASE)
+# A word is a run of letters, digits or Indic script characters (vowel signs
+# included, so Tamil or Bengali words are not split into fragments).
+_WORD = re.compile(r"[\w\u0900-\u0DFF]+")
 _YES = re.compile(r"\b(?:yes|yeah|yep|sure|okay|ok|go ahead|do it|please do)\b", re.IGNORECASE)
 _NO = re.compile(r"\b(?:no|nope|don'?t|do not|stop|cancel|wait)\b", re.IGNORECASE)
 
@@ -103,37 +110,46 @@ class Confidence:
 
 
 def detect_signals(text: str) -> list[Signal]:
-    found: list[Signal] = []
-    for signal_type, severity, patterns in _COMPILED:
-        for pat in patterns:
-            m = pat.search(text or "")
-            if m:
-                start = max(m.start() - 40, 0)
-                found.append(Signal(signal_type, severity,
-                                    (text[start:m.end() + 40]).strip()[:240]))
-                break
-    return found
+    """Care signals in English and in every supported Indian language."""
+    found: dict[str, Signal] = {}
+    text = text or ""
+    candidates = [(t, sev, pat) for t, sev, pats in _COMPILED for pat in pats]
+    candidates += multilingual.SIGNAL_PATTERNS
+    for signal_type, severity, pat in candidates:
+        if signal_type in found:
+            continue
+        m = pat.search(text)
+        if m:
+            start = max(m.start() - 40, 0)
+            found[signal_type] = Signal(signal_type, severity,
+                                        text[start:m.end() + 40].strip()[:240])
+    order = [t for t, _, _ in _SIGNALS]
+    return sorted(found.values(), key=lambda s: order.index(s.signal_type))
 
 
 def score_utterance(text: str) -> Confidence:
     clean = (text or "").strip()
     reasons: list[str] = []
     score = 100
-    words = re.findall(r"[A-Za-zऀ-ॿ]+|\d+", clean)
+    words = _WORD.findall(clean)
     if not words:
         return Confidence(0, ("nothing intelligible was said",))
-    letters = sum(ch.isalnum() for ch in clean)
-    if letters / max(len(clean), 1) < 0.5:
+    # Letters, Indic vowel signs and digits all count as speech, not noise.
+    letters = sum(unicodedata.category(ch)[0] in "LMN" for ch in clean)
+    if letters / max(len(clean.replace(" ", "")), 1) < 0.5:
         score -= 35
         reasons.append("the message is mostly symbols or noise")
-    if len(words) < 2 and not _YES.search(clean) and not _NO.search(clean):
+    lowered = {w.lower() for w in words}
+    said_yes = bool(_YES.search(clean) or lowered & multilingual.YES_WORDS)
+    said_no = bool(_NO.search(clean) or lowered & multilingual.NO_WORDS)
+    if len(words) < 2 and not said_yes and not said_no:
         score -= 25
         reasons.append("very short reply without a clear yes or no")
-    unsure = len(_UNCERTAIN.findall(clean))
+    unsure = len(_UNCERTAIN.findall(clean)) + len(multilingual.UNSURE_RE.findall(clean))
     if unsure:
         score -= min(30 * unsure, 60)
         reasons.append("the customer sounds unsure")
-    if _YES.search(clean) and _NO.search(clean) and len(words) < 12:
+    if said_yes and said_no and len(words) < 12:
         score -= 30
         reasons.append("yes and no in the same short reply")
     return Confidence(max(min(score, 100), 0), tuple(reasons))
@@ -170,10 +186,16 @@ class TurnCheck:
     raised: list[dict[str, Any]]
     guard: str | None
     care_reply: str | None
+    language: str = languages.DEFAULT_LANGUAGE
 
 
-def begin_turn(account_id: str, session_id: str, message: str) -> TurnCheck:
-    """Score the utterance, store any care signal, and decide the turn's guard."""
+def begin_turn(account_id: str, session_id: str, message: str,
+               language: str | None = None) -> TurnCheck:
+    """Score the utterance, store any care signal, and decide the turn's guard.
+
+    ``language`` is the one in use on the call; the message itself wins when its
+    language is clear, so a scripted care reply is spoken in the caller's words.
+    """
     from agents.gateway import DEFAULT_GATEWAY
 
     utterance = score_utterance(message)
@@ -188,13 +210,14 @@ def begin_turn(account_id: str, session_id: str, message: str) -> TurnCheck:
             import logging
             logging.getLogger(__name__).exception("could not store care signal")
     high = next((s for s in signals if s.severity == "HIGH"), None)
-    care_reply = CARE_REPLIES.get(high.signal_type) if high else None
+    lang = languages.choose(message, current=language)
+    care_reply = multilingual.care_reply(high.signal_type, lang, CARE_REPLIES) if high else None
     guard = None
     if raised or DEFAULT_GATEWAY.active_signals(account_id):
         guard = "CUSTOMER_NEEDS_CARE"
     elif utterance.low:
         guard = "LOW_CONFIDENCE"
-    return TurnCheck(utterance, signals, raised, guard, care_reply)
+    return TurnCheck(utterance, signals, raised, guard, care_reply, lang)
 
 
 def end_turn(session_id: str, check: TurnCheck,

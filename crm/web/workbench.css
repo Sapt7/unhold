@@ -316,7 +316,7 @@ table.data.compact td, table.data.compact th { padding: 5px 8px; }
 
 /* Phones: every control is a comfortable tap target. */
 @media (max-width: 640px) {
-  .btn, .btn-sm, .dropdown-item, select, .tab, .unstop-select-trigger,
+  .btn, .btn-sm, .dropdown-item, select, .tab, .unhold-select-trigger,
   input:not([type="checkbox"]):not([type="radio"]), .field textarea { min-height: 44px; }
   .icon-btn { min-width: 44px; min-height: 44px; }
   .grid > *, .list-row > * { min-width: 0; }
@@ -327,8 +327,8 @@ table.data.compact td, table.data.compact th { padding: 5px 8px; }
   .kpis, .matrix, .rbac-features { grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr)); }
   .topbar-right { flex: none; gap: 6px; }
   .operator > span { display: none; }
-  .operator .unstop-select.is-compact { min-width: 0; max-width: 112px; }
-  .unstop-select.is-compact .unstop-select-trigger { min-height: 44px; }
+  .operator .unhold-select.is-compact { min-width: 0; max-width: 112px; }
+  .unhold-select.is-compact .unhold-select-trigger { min-height: 44px; }
 }
 
 .tech-details { margin-top: 12px; }
@@ -340,3 +340,8 @@ table.data.compact td, table.data.compact th { padding: 5px 8px; }
 .offer-strip { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
 .offer-chip { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid var(--line); border-left: 4px solid var(--brand, #4f46e5); background: var(--brand-soft); border-radius: var(--radius); font-size: 13px; }
 @media (max-width: 600px) { .care-banner { flex-direction: column; align-items: flex-start; } }
+/* language the agents use with this customer (languages.js) */
+.lang-chip { display: inline-flex; align-items: center; min-height: 28px; padding: 2px 10px; margin-left: 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--brand-soft); color: inherit; font-size: 12px; cursor: pointer; }
+.lang-chip:disabled { cursor: default; opacity: .8; }
+.lang-badge { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--brand-soft); font-size: 11px; }
+@media (max-width: 600px) { .lang-chip { min-height: 44px; margin: 6px 0 0; } }

@@ -9,7 +9,9 @@ from sqlalchemy.orm import Session
 
 from cms.api.deps import actor, db
 from cms.core.errors import ValidationFailed
+from cms.domain import languages
 from cms.services.otp import OtpService
+from cms.services.preferences import PreferenceService
 from cms.services.signals import SIGNAL_TYPES, SignalService
 
 router = APIRouter(tags=["Account Management"])
@@ -81,3 +83,26 @@ def resolve_signal(signal_id: str, payload: SignalResolve, session: Session = De
                    actor_name: str = Depends(actor)):
     service = SignalService(session)
     return service.serialize(service.resolve(signal_id, payload.note, actor_name))
+
+
+# ---- language -----------------------------------------------------------------
+class LanguageSet(BaseModel):
+    language: str = Field(min_length=2, max_length=20)
+
+
+@router.get("/languages", summary="Languages the agents can speak")
+def list_languages():
+    return {"items": languages.as_list(), "default": languages.DEFAULT_LANGUAGE}
+
+
+@router.get("/accounts/{account_id}/language", summary="Customer's preferred language")
+def get_language(account_id: str, session: Session = Depends(db)):
+    return PreferenceService(session).language(account_id)
+
+
+@router.put("/accounts/{account_id}/language",
+            summary="Set the language agents use with this customer")
+def set_language(account_id: str, payload: LanguageSet, session: Session = Depends(db),
+                 actor_name: str = Depends(actor)):
+    return PreferenceService(session).set_language(account_id, payload.language,
+                                                   actor=actor_name)

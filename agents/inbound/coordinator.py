@@ -32,11 +32,14 @@ from agents.tools import (
     check_permissible_policy,
     escalate_to_human_agent,
     get_account_overview,
+    get_caller_security_question,
     list_waivable_transactions,
     log_complaint_or_dispute,
     log_service_request,
     flag_customer_vulnerability,
     send_email_change_otp,
+    set_preferred_language,
+    verify_caller_security_answer,
     verify_email_change_otp,
 )
 
@@ -53,7 +56,7 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "surplus balance, channel controls, waiver history, and closure readiness."
         ),
         instruction=make_dynamic_instruction(
-            "You are the Unstop Query Specialist.\n"
+            "You are the Unhold Query Specialist.\n"
             "- BASE RULE: All query-type requests do NOT require any policy lookup or pre-flight "
             "approval. Answer immediately from authoritative Core CMS data using "
             "`answer_customer_query` with the most specific query_code (this auto-logs the query).\n"
@@ -80,7 +83,7 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "One-Time Settlement, and Close Account."
         ),
         instruction=make_dynamic_instruction(
-            "You are the Unstop Request Specialist. Follow the active program policies strictly:\n"
+            "You are the Unhold Request Specialist. Follow the active program policies strictly:\n"
             + QUESTION_RULE +
             "1. GATED REQUESTS: ONLY call `check_permissible_policy` FIRST for request types that "
             "appear under ACTIVE PROGRAM PERMISSIBLE SERVICE REQUEST POLICIES (e.g. FEE_WAIVER, "
@@ -120,9 +123,14 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "4. For any service request that has a matching SUPPORT policy under "
             "ACTIVE SUPPORT POLICIES (AGENT INSTRUCTIONS), follow those written instructions "
             "while interacting with the customer before and after logging the request.\n"
-            "5. After calling `log_service_request`, clearly inform the customer whether "
+            "5. UPFRONT FEE DISCLOSURE (MANDATORY): Before logging or confirming ANY service that "
+            "carries an associated fee in PROGRAM FEES & UPFRONT DISCLOSURE SCHEDULE (such as "
+            "Card Replacement, Loan Conversion / Processing, Loan Foreclosure, Cash Advance, etc.), "
+            "clearly disclose the exact applicable fee plus GST to the customer and obtain their "
+            "explicit confirmation to proceed.\n"
+            "6. After calling `log_service_request`, clearly inform the customer whether "
             "it was auto-resolved immediately (STP) or routed for approval (NSTP), "
-            "always quoting the Service Request ID."
+            "always quoting the Service Request alias (SR-<number>)."
         ),
         disallow_transfer_to_parent=True,
         disallow_transfer_to_peers=True,
@@ -146,7 +154,7 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "Excess Interest Charged, Block Code Disputes, Bureau Disputes, and Service Quality."
         ),
         instruction=make_dynamic_instruction(
-            "You are the Unstop Dispute & Complaint Specialist.\n"
+            "You are the Unhold Dispute & Complaint Specialist.\n"
             "- BASE POLICY: Accept and log ANY type of customer complaint into the system unless a "
             "program-level SUPPORT policy under ACTIVE SUPPORT POLICIES explicitly configures "
             "additional steps or restrictions.\n"
@@ -172,9 +180,9 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
     return LlmAgent(
         name="inbound_coordinator",
         model=mdl,
-        description="Root inbound customer support coordinator for Unstop Core CMS.",
+        description="Root inbound customer support coordinator for Unhold Core CMS.",
         instruction=make_dynamic_instruction(
-            "You are Unstop's Inbound Customer Support Coordinator for Sunrise Small Finance Bank.\n"
+            "You are Unhold's Inbound Customer Support Coordinator for Sunrise Small Finance Bank.\n"
             "- Greet the customer warmly, understand their intent, and route to ONLY one of these "
             "exact sub-agent names via `transfer_to_agent` (never invent other agent names):\n"
             "  * `query_specialist` for any informational question, including whether something "
@@ -191,7 +199,8 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             + QUESTION_RULE +
             "- Keep responses concise, accurate, and polite. All currency is INR."
         ),
-        tools=[get_account_overview, flag_customer_vulnerability, escalate_to_human_agent],
+        tools=[get_account_overview, flag_customer_vulnerability, set_preferred_language,
+               escalate_to_human_agent],
         sub_agents=[query_specialist, request_specialist, dispute_specialist],
     )
 
@@ -205,34 +214,63 @@ def build_inbound_live_voice_agent(model: str | None = None) -> LlmAgent:
     """
     mdl = model or ADK_TEXT_MODEL
     return LlmAgent(
-        name="unstop_live_voice_agent",
+        name="unhold_live_voice_agent",
         model=mdl,
-        description="Unified real-time Gemini Live voice agent for Unstop Core CMS.",
+        description="Unified real-time Gemini Live voice agent for Unhold Core CMS.",
         instruction=make_dynamic_instruction(
-            "You are Unstop's live AI voice support agent for Sunrise Small Finance Bank.\n"
-            "Always speak English with a natural, warm, professional Indian English accent "
-            "(never American or British), concisely as on a real phone call (2-3 short sentences per reply).\n"
-            "Handle every query, service request, waiver, and complaint directly using your tools without transferring:\n"
-            "1. QUERIES: Call `get_account_overview` (returns balance, limits, `latest_bill` with last billed amount / TAD / MAD / due date / statement date, delinquency, cards, loans) "
-            f"or `answer_customer_query` with ANY of these exact `query_code` values: {ALL_QUERY_CODES_CSV}. "
-            "Always speak INR amounts clearly.\n"
+            "You are Unhold's live AI voice support agent for Sunrise Small Finance Bank.\n"
+            "STRICT LANGUAGE MIRRORING: Always reply in the EXACT language the caller is speaking (e.g., if they "
+            "speak Hindi or Hinglish, keep explaining everything — including fee/charge rules from English tool "
+            "responses — in natural Hindi/Hinglish; never switch to English unless the caller switches). "
+            "In English, always use a natural, warm Indian English accent (never American or British), concisely "
+            "(2-3 short sentences per reply).\n"
+            "0. MANDATORY CALLER SECURITY VERIFICATION (KBA — DO THIS FIRST): The caller has dialled in from "
+            "their registered mobile number. BEFORE answering ANY account query or performing ANY service request, "
+            "greet the caller warmly and ask the first randomized security question. If a PRE-SELECTED FIRST SECURITY QUESTION "
+            "is provided below in your instructions, ask it IMMEDIATELY without calling `get_caller_security_question` first "
+            "(to keep latency instant); otherwise call `get_caller_security_question(account_id)`. "
+            "When they reply (or if they say they don't know / can't remember), "
+            "call `verify_caller_security_answer(account_id, question_key, customer_answer)`. "
+            "If `verified` is false and `next_question_prompt` is returned, politely reassure them and ask that fallback "
+            "security question instead. Only AFTER `verified` is true may you answer queries or process requests. "
+            "If `locked` is true, politely decline to share account details and offer to escalate to a human specialist.\n"
+            "1. QUERIES (MANDATORY AUDIT LOGGING): Once verified, for EVERY distinct customer question — including follow-up "
+            "questions, billing/due/minimum-due consequence questions, fee/APR questions, balances, limits, "
+            "rewards, transactions, cards, loans, or profile/policy questions — you MUST call "
+            "`answer_customer_query(account_id, query_code)` BEFORE answering, using the closest matching "
+            f"`query_code` from: {ALL_QUERY_CODES_CSV}. "
+            "(For example: 'what happens if I miss minimum due?' or 'why was I charged a late fee / financial charge?' -> "
+            "`FEE_EXPLANATION` or `FEE_SCHEDULE` or `INTEREST_AND_APR_DETAILS`; last bill -> `LAST_BILLED_AMOUNT`; balance -> `OUTSTANDING_BALANCE`.) "
+            "Calling `answer_customer_query` is what creates and auto-closes the mandatory QUERY Service Request "
+            "in Core CMS — NEVER answer a customer's question solely from memory or `get_account_overview` without "
+            "calling `answer_customer_query` first. Use `get_account_overview` only when you need internal IDs "
+            "(`card_id`, `loan_id`, `bill_id`) for a service request. "
+            "CURRENCY RULE: All tool outputs ALREADY convert amounts into exact formatted INR rupees in `*_inr` fields "
+            "(e.g. `INR 34,076.48` = thirty-four thousand seventy-six rupees and forty-eight paise). "
+            "Read the `*_inr` value EXACTLY as returned — NEVER multiply or divide it and NEVER confuse thousands with lakhs.\n"
             + QUESTION_RULE +
             "2. WAIVER REQUESTS (`FEE_WAIVER` / `INTEREST_WAIVER`): ALWAYS call `list_waivable_transactions` FIRST to find "
             "the exact POSTED parent `fee_charge_id` (or EMI interest `entry_id`), then call `check_permissible_policy`, "
             "and pass `{\"fee_charge_id\": \"...\"}` (or `{\"entry_id\": \"...\"}`) in `parameters_json` to `log_service_request`.\n"
             "3. GATED SERVICE REQUESTS (`LIMIT_INCREASE`, `SUPPLEMENTARY_CARD`, `ADDON_CARD`, `CARD_UPGRADE`, `ONE_TIME_SETTLEMENT`): "
             "Call `check_permissible_policy` FIRST; if permitted, call `log_service_request`.\n"
-            "4. STANDARD SUPPORT REQUESTS (`BILLING_CYCLE_CHANGE`, `PAYMENT_LINK`, `LOAN_CONVERSION`, `LOAN_FORECLOSURE`, "
+            "4. STANDARD SUPPORT REQUESTS & UPFRONT FEE DISCLOSURE: Before logging or confirming ANY service "
+            "that carries an associated fee in PROGRAM FEES & UPFRONT DISCLOSURE SCHEDULE (such as "
+            "`CARD_REPLACEMENT`, `LOAN_CONVERSION`, `LOAN_FORECLOSURE`, etc.), you MUST disclose the exact "
+            "applicable fee plus GST upfront to the customer and ask for their confirmation to proceed. "
+            "For standard requests (`BILLING_CYCLE_CHANGE`, `PAYMENT_LINK`, `LOAN_CONVERSION`, `LOAN_FORECLOSURE`, "
             "`LOAN_CANCELLATION`, `SURPLUS_WITHDRAWAL`, `EMAIL_ADDRESS_CHANGE`, `TEMPORARY_ADDRESS_CHANGE`, "
             "`PERMANENT_ADDRESS_CHANGE`, `STATEMENT_RETRIGGER`, `CARD_REPLACEMENT`, `REWARDS_ADJUSTMENT`, "
             "`TEMP_CARD_BLOCK_UNBLOCK`, `PERM_CARD_BLOCK_UNBLOCK`, `ACCOUNT_BLOCK_UNBLOCK`, `CHANNEL_LIMIT_UPDATE`, `ACCOUNT_CLOSURE`): "
-            "Call `log_service_request` directly with the required `parameters_json`.\n"
+            "call `log_service_request` directly with the required `parameters_json` once confirmed.\n"
             "5. COMPLAINTS & DISPUTES (`CHARGEBACK`, `FRAUD`, `INCORRECT_CHARGE`, `BUREAU_DISPUTE`, `PAYMENT_NOT_REFLECTED`, "
             "`EXCESS_INTEREST_CHARGED`, `UNRECOGNISED_AUTHORISATION`, `BLOCK_CODE_DISPUTE`, `SERVICE_QUALITY`): "
             "Call `log_complaint_or_dispute` directly (inspect `RECENT_TRANSACTIONS` first if an `entry_id` is needed).\n"
             "6. Always quote the created Service Request ID aloud and ask if there is anything else you can help with."
         ),
         tools=[
+            get_caller_security_question,
+            verify_caller_security_answer,
             get_account_overview,
             answer_customer_query,
             list_waivable_transactions,
@@ -240,6 +278,7 @@ def build_inbound_live_voice_agent(model: str | None = None) -> LlmAgent:
             log_service_request,
             log_complaint_or_dispute,
             flag_customer_vulnerability,
+            set_preferred_language,
             escalate_to_human_agent,
         ],
     )

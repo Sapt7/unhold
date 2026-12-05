@@ -330,6 +330,11 @@ async def run_twilio_media_stream(websocket: WebSocket) -> None:
         runner = Runner(agent=agent, app_name=ADK_APP_NAME, session_service=_SESSION_SERVICE)
         policy_brief = await asyncio.to_thread(build_program_policy_brief, account_id)
         task_brief = await asyncio.to_thread(build_outbound_task_brief, task_id) if task_id else ""
+        # Phone calls open in the customer's saved language.
+        from agents.gateway import DEFAULT_GATEWAY
+        from cms.domain import languages as _languages
+
+        lang = await asyncio.to_thread(DEFAULT_GATEWAY.session_language, account_id, vs_id)
         await _SESSION_SERVICE.create_session(
             app_name=ADK_APP_NAME,
             user_id=account_id,
@@ -339,6 +344,7 @@ async def run_twilio_media_stream(websocket: WebSocket) -> None:
                 "program_policy_brief": policy_brief,
                 "outbound_task_brief": task_brief,
                 "is_live_voice": True,
+                "language": lang,
             },
         )
         queue = LiveRequestQueue()
@@ -347,7 +353,7 @@ async def run_twilio_media_stream(websocket: WebSocket) -> None:
         run_config = RunConfig(
             streaming_mode=StreamingMode.BIDI,
             response_modalities=["AUDIO"],
-            speech_config=build_live_speech_config(),
+            speech_config=build_live_speech_config(_languages.get(lang).speech_code),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )
