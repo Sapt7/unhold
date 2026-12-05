@@ -117,3 +117,269 @@ def test_twilio_media_stream_ws_and_session_issues_persistence(client, session, 
     ij = issues_resp.json()
     assert ij["count"] >= 1
     assert len(ij["queries"]) >= 1
+
+
+def test_inr_humanization_prevents_paise_as_lakhs(session, account):
+    """Tool outputs must replace raw *_paise integers with formatted INR strings."""
+    from agents.tools import _format_inr, _humanize_inr_payload, answer_customer_query
+
+    assert _format_inr(3407648) == "INR 34,076.48"
+    assert _format_inr(10000000) == "INR 1,00,000"
+    assert _format_inr(500000) == "INR 5,000"
+    assert _format_inr(-250050) == "-INR 2,500.50"
+
+    sample = _humanize_inr_payload({
+        "total_outstanding_paise": 3407648,
+        "nested": [{"minimum_amount_due_paise": 500000}],
+    })
+    assert "total_outstanding_paise" not in sample
+    assert sample["total_outstanding_inr"] == "INR 34,076.48"
+    assert sample["nested"][0]["minimum_amount_due_inr"] == "INR 5,000"
+
+    session.commit()
+    res = answer_customer_query(account["account"].account_id, "OUTSTANDING_BALANCE")
+    assert res["ok"] is True
+    assert "total_outstanding_paise" not in res["result"]
+    assert res["result"]["total_outstanding_inr"].startswith("INR ")
+
+
+def test_kba_randomized_security_verification_and_fallback(session, account):
+    """Live voice KBA blocks account tools until caller answers a randomized security
+    question (with automatic fallback to another question on miss)."""
+    from agents.tools import (
+        CURRENT_ACCOUNT_ID,
+        CURRENT_CALLER_VERIFIED,
+        CURRENT_LIVE_KBA_REQUIRED,
+        CURRENT_VOICE_SESSION_ID,
+        _clear_kba_state,
+        answer_customer_query,
+        get_caller_security_question,
+        verify_caller_security_answer,
+    )
+    from cms.core.ids import new
+    from cms.models import CustomerAddress
+
+    acc = account["account"]
+    cust = account["customer"]
+    cust.customer_father_name = "Rajesh Mehta"
+    cust.customer_mother_name = "Sunita Mehta"
+    session.add(CustomerAddress(
+        customer_address_id=new("addr"),
+        customer_id=cust.customer_id,
+        customer_address_type="PERMANENT",
+        customer_address_line1="12 MG Road",
+        customer_address_city="Bengaluru",
+        customer_address_state="Karnataka",
+        customer_address_pincode="560038",
+    ))
+    session.add(CustomerAddress(
+        customer_address_id=new("addr"),
+        customer_id=cust.customer_id,
+        customer_address_type="CURRENT",
+        customer_address_line1="88 Cyber City",
+        customer_address_city="Gurugram",
+        customer_address_state="Haryana",
+        customer_address_pincode="122002",
+    ))
+    session.commit()
+
+    acc_id = acc.account_id
+    truth = {
+        "father_name": "Rajesh Mehta",
+        "mother_name": "Sunita Mehta",
+        "permanent_pincode": "560038",
+        "delivery_pincode": "122002",
+    }
+
+    sid = "vsn_test_kba_001"
+    t1 = CURRENT_VOICE_SESSION_ID.set(sid)
+    t2 = CURRENT_ACCOUNT_ID.set(acc_id)
+    t3 = CURRENT_CALLER_VERIFIED.set(False)
+    t4 = CURRENT_LIVE_KBA_REQUIRED.set(True)
+    try:
+        # 1. Account query blocked before KBA verification
+        blocked = answer_customer_query(acc_id, "OUTSTANDING_BALANCE")
+        assert blocked["ok"] is False
+        assert blocked["error"] == "CALLER_NOT_VERIFIED"
+
+        # 2. Fetch first randomized security question
+        q1 = get_caller_security_question(acc_id)
+        assert q1["ok"] is True
+        assert q1["verified"] is False
+        assert q1["question_key"] in truth
+        assert q1["remaining_fallback_questions"] == 3
+
+        # 3. Wrong answer triggers fallback to a different question
+        miss = verify_caller_security_answer(acc_id, q1["question_key"], "I do not remember")
+        assert miss["ok"] is False
+        assert miss["verified"] is False
+        assert miss["locked"] is False
+        assert miss["next_question_key"] != q1["question_key"]
+        assert miss["next_question_key"] in truth
+
+        # 4. Correct answer on fallback question verifies caller & unlocks tools
+        hit = verify_caller_security_answer(acc_id, miss["next_question_key"], truth[miss["next_question_key"]])
+        assert hit["ok"] is True
+        assert hit["verified"] is True
+
+        # 5. Account query now succeeds
+        allowed = answer_customer_query(acc_id, "OUTSTANDING_BALANCE")
+        assert allowed["ok"] is True
+        assert allowed["answered"] is True
+    finally:
+        _clear_kba_state(sid)
+        CURRENT_VOICE_SESSION_ID.reset(t1)
+        CURRENT_ACCOUNT_ID.reset(t2)
+        CURRENT_CALLER_VERIFIED.reset(t3)
+        CURRENT_LIVE_KBA_REQUIRED.reset(t4)
+
+
+def test_live_ws_by_mobile_number_without_account_selection(client, session, account):
+    """Connecting to /unhold/live?caller_phone=... resolves the customer by mobile
+    number and starts the session with KBA verification required."""
+    acc = account["account"]
+    cust = account["customer"]
+    session.commit()
+
+    # Unregistered number returns structured error
+    with client.websocket_connect("/api/cms/v1/unhold/live?caller_phone=9999900000&actor=ops.one") as ws:
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["code"] == "PHONE_NOT_REGISTERED"
+
+    # Registered number connects directly without account_id and requires KBA
+    with client.websocket_connect(
+        f"/api/cms/v1/unhold/live?caller_phone={cust.customer_mobile_number}&actor=ops.one"
+    ) as ws:
+        sess = ws.receive_json()
+        assert sess["type"] == "session"
+        assert sess["account_id"] == acc.account_id
+        assert sess["caller_name"] == cust.customer_full_name
+        assert sess["kba_required"] is True
+        ws.send_json({"type": "close"})
+
+
+def test_session_detail_mood_csat_action_confidence_and_human_eval(client, session, account):
+    """Session detail returns mood, agent CSAT, per-action confidence, issues, transcript,
+    and supports human QA evaluation + model learning eval export."""
+    acc = account["account"]
+    session.commit()
+
+    chat = client.post(
+        "/api/cms/v1/unhold/chat",
+        json={"account_id": acc.account_id, "message": "What is my total outstanding balance? Thank you!"},
+    )
+    assert chat.status_code == 200
+    sid = chat.json()["session_id"]
+
+    # 1. Fetch session detail -> mood, agent CSAT, action confidence, issues, transcript
+    det = client.get(f"/api/cms/v1/unhold/sessions/{sid}")
+    assert det.status_code == 200
+    body = det.json()
+    s = body["session"]
+    assert s["overall_mood"] in ("POSITIVE", "CALM", "NEUTRAL", "CONCERNED", "FRUSTRATED", "DISTRESSED")
+    assert 1 <= s["agent_csat_score"] <= 5
+    assert s["agent_csat_rationale"]
+    assert len(body["transcript"]) >= 2
+    assert len(body["actions"]) >= 1
+    assert all(a["confidence_pct"] is not None for a in body["actions"])
+    assert body["issue_counts"]["queries"] >= 1
+
+    # 2. Submit human QA evaluator rating
+    ev = client.post(
+        f"/api/cms/v1/unhold/sessions/{sid}/evaluate",
+        json={"rating": 5, "verdict": "PASS", "notes": "Clear Indian English, accurate INR balance, query SR logged."},
+    )
+    assert ev.status_code == 200
+    ev_s = ev.json()["session"]
+    assert ev_s["human_eval_rating"] == 5
+    assert ev_s["human_eval_verdict"] == "PASS"
+    assert "Clear Indian English" in ev_s["human_eval_notes"]
+    assert ev_s["human_evaluated_by"]
+    assert ev_s["human_evaluated_at"]
+
+    # 3. Export eval dataset for model learning
+    exp = client.get("/api/cms/v1/unhold/evals/export")
+    assert exp.status_code == 200
+    items = exp.json()["items"]
+    assert any(x["session_id"] == sid and x["human_eval_rating"] == 5 for x in items)
+
+
+def test_nstp_resolution_outbound_followup_policy_toggle(client, session, account):
+    """When an issue's active SUPPORT policy enables `nstp_resolution_outbound_followup`,
+    resolving (approving or rejecting) an NSTP Service Request automatically queues an
+    NSTP_RESOLUTION_FOLLOWUP outbound campaign task."""
+    from datetime import date
+    from sqlalchemy import select
+    from cms.core.ids import new
+    from cms.models import OutboundCampaignTask, Policy
+    from cms.services.service_requests import ServiceRequestService
+    from agents.instructions import build_outbound_task_brief
+
+    acc = account["account"]
+    sr_svc = ServiceRequestService(session)
+
+    # 1. Without policy toggle -> rejecting an NSTP request does NOT queue a follow-up task
+    sr1 = sr_svc.create(
+        account_id=acc.account_id,
+        catalogue_code="CARD_REPLACEMENT",
+        parameters={"card_id": account["card"].card_id, "reason": "Damaged card"},
+        actor="crm.agent",
+    )
+    session.commit()
+    r1 = client.patch(
+        f"/api/crm/v1/service-requests/{sr1.service_request_id}",
+        json={"status": "REJECTED", "resolution": "Card is already blocked"},
+        headers={"X-Actor": "ops.approver"},
+    )
+    assert r1.status_code == 200
+    assert session.scalar(
+        select(OutboundCampaignTask).where(OutboundCampaignTask.reference_id == sr1.service_request_id)
+    ) is None
+
+    # 2. Enable `nstp_resolution_outbound_followup` on an active SUPPORT policy for CARD_REPLACEMENT
+    pol = Policy(
+        policy_id=new("policy"),
+        program_id=acc.program_id,
+        policy_category="SUPPORT",
+        policy_code="SUP_CARD_REPL_FOLLOWUP",
+        policy_name="Card Replacement NSTP Follow-Up",
+        policy_version=1,
+        policy_status="ACTIVE",
+        effective_from=date.today(),
+        rules={
+            "applies_to_category": "SUPPORT",
+            "catalogue_code": "CARD_REPLACEMENT",
+            "agent_instructions": "Disclose card replacement fee upfront before logging.",
+            "nstp_resolution_outbound_followup": True,
+            "nstp_followup_message_hint": "Inform customer warmly about their card replacement decision.",
+        },
+    )
+    session.add(pol)
+    sr2 = sr_svc.create(
+        account_id=acc.account_id,
+        catalogue_code="CARD_REPLACEMENT",
+        parameters={"card_id": account["card"].card_id, "reason": "Chip worn out"},
+        actor="crm.agent",
+    )
+    session.commit()
+
+    # 3. Resolve (approve) NSTP request -> automatically queues NSTP_RESOLUTION_FOLLOWUP campaign task
+    r2 = client.patch(
+        f"/api/crm/v1/service-requests/{sr2.service_request_id}",
+        json={"status": "RESOLVED", "resolution": "Replacement card dispatched"},
+        headers={"X-Actor": "ops.approver"},
+    )
+    assert r2.status_code == 200
+    task = session.scalar(
+        select(OutboundCampaignTask).where(
+            OutboundCampaignTask.campaign_type == "NSTP_RESOLUTION_FOLLOWUP",
+            OutboundCampaignTask.reference_id == sr2.service_request_id,
+        )
+    )
+    assert task is not None
+    assert task.status == "QUEUED"
+    assert task.policy_code == "SUP_CARD_REPL_FOLLOWUP"
+    brief = build_outbound_task_brief(task.task_id)
+    assert "APPROVED" in brief
+    assert "Replacement card dispatched" in brief

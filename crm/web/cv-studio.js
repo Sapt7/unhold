@@ -1,5 +1,5 @@
 /* Collections Voice — shared helpers and Agent Studio (screens A1–A8).
-   Loaded after rules.js. Registers view loaders; never edits other files' internals. */
+   Loaded after enhance.js. Registers view loaders; never edits other files' internals. */
 
 /* Two modules share these screens: Collections Voice (cv-*) and Offer Calls (of-*).
    Each keeps its own page state, API base and permission keys. */

@@ -45,7 +45,46 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 def init_db(bind=None) -> None:
     from cms import models  # noqa: F401  (register mappers)
 
-    Base.metadata.create_all(bind or engine)
+    target = bind or engine
+    Base.metadata.create_all(target)
+    if str(target.url).startswith("sqlite"):
+        _ensure_sqlite_columns(target)
+
+
+def _ensure_sqlite_columns(target) -> None:
+    """Idempotently add newer nullable columns to existing SQLite tables."""
+    migrations = {
+        "customer": [
+            ("customer_preferred_language", "VARCHAR(16)"),
+        ],
+        "voice_session": [
+            ("language", "VARCHAR(16)"),
+            ("overall_mood", "VARCHAR(24)"),
+            ("agent_csat_score", "INTEGER"),
+            ("agent_csat_rationale", "VARCHAR(400)"),
+            ("human_eval_rating", "INTEGER"),
+            ("human_eval_verdict", "VARCHAR(24)"),
+            ("human_eval_notes", "VARCHAR(1000)"),
+            ("human_evaluated_by", "VARCHAR(64)"),
+            ("human_evaluated_at", "DATETIME"),
+        ],
+        "voice_action": [
+            ("specialist_agent_code", "VARCHAR(48)"),
+        ],
+    }
+    with target.begin() as conn:
+        for table, cols in migrations.items():
+            existing = {
+                row[1]
+                for row in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+            }
+            if not existing:
+                continue
+            for col_name, col_type in cols:
+                if col_name not in existing:
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}"
+                    )
 
 
 def reset_db(bind=None) -> None:

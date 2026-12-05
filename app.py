@@ -163,7 +163,7 @@ app = FastAPI(
     title=settings.app_name,
     version="2.0.0",
     description=(
-        "Unstop — API-first credit management system for card, loan, and "
+        "Unhold — API-first credit management system for card, loan, and "
         "credit-line-on-UPI programmes.\n\n"
         "**Money on the wire is integer paise** with a `_paise` suffix. "
         "**Mutations accept an `Idempotency-Key`** and return an `operation_id`; "

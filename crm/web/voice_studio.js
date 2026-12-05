@@ -1,4 +1,4 @@
-/* Unstop Live Gemini Voice Studio
+/* Unhold Live Gemini Voice Studio
  * Real-time bidirectional browser voice client over WS /api/cms/v1/unhold/live/{account_id}
  * - Mic capture: Web Audio API -> downsampled 16 kHz Int16 PCM -> base64 JSON frames
  * - Speaker playback: incoming 24 kHz Int16 PCM -> gapless AudioBuffer queue + barge-in flush
@@ -122,7 +122,7 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
-  function appendAction(name, result, srId) {
+  function appendAction(name, result, srId, srAlias) {
     const feed = document.getElementById("vs-actions");
     if (!feed) return;
     const empty = feed.querySelector(".vs-empty");
@@ -131,12 +131,15 @@
     row.style.cssText = "padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--surface)";
     const ok = result && result.ok !== false;
     const statusText = result?.status || result?.decision || (ok ? "OK" : (result?.error || "ERROR"));
-    const badgeColor = srId ? "#059669" : (ok ? "#1B4DFF" : "#DC2626");
+    const displaySr = srAlias || result?.sr_alias || (result?.request_number ? `SR-${result.request_number}` : srId);
+    const delegated = result?.delegated_to || "";
+    const badgeColor = displaySr ? "#059669" : (ok ? "#1B4DFF" : "#DC2626");
     row.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
       <strong class="mono" style="font-size:12px">${_esc(name)}</strong>
       <span class="mono" style="font-size:11px;padding:2px 7px;border-radius:99px;background:var(--paper);color:${badgeColor};font-weight:600">${_esc(statusText)}</span>
     </div>
-    ${srId ? `<div style="font-size:12px;margin-bottom:3px"><strong>Issue Created:</strong> <code class="mono">${_esc(srId)}</code></div>` : ""}
+    ${delegated ? `<div style="font-size:11.5px;margin-bottom:3px;color:var(--brand);font-weight:600">Delegated → ${_esc(delegated)}</div>` : ""}
+    ${displaySr ? `<div style="font-size:12px;margin-bottom:3px"><strong>Service Request:</strong> ${srId ? `<a href="#" class="entity-link mono" data-open-sr="${_esc(srId)}">${_esc(displaySr)}</a>` : `<code class="mono">${_esc(displaySr)}</code>`}</div>` : ""}
     <div class="muted" style="font-size:11.5px;word-break:break-word">${_esc(JSON.stringify(result || {}).slice(0, 180))}</div>`;
     feed.appendChild(row);
     feed.scrollTop = feed.scrollHeight;
@@ -207,31 +210,45 @@
 
   async function startCall() {
     if (studio.connected) return;
-    const accSel = document.getElementById("vs-account");
+    const phoneInp = document.getElementById("vs-phone");
     const modeSel = document.getElementById("vs-mode");
-    const accountId = accSel ? accSel.value : "";
+    const callerPhone = (phoneInp ? phoneInp.value : "").trim();
     const mode = modeSel ? modeSel.value : "INBOUND";
-    if (!accountId) {
-      if (typeof toast === "function") toast("Select a customer account first.", "error");
+    if (!callerPhone || callerPhone.replace(/\D/g, "").length < 10) {
+      if (typeof toast === "function") toast("Enter a valid 10-digit registered mobile number first.", "error");
       return;
     }
 
-    studio.accountId = accountId;
+    studio.accountId = null;
+    studio.callerPhone = callerPhone;
     studio.mode = mode;
     studio.sessionId = null;
     studio.muted = false;
     studio.inDraft = "";
     studio.outDraft = "";
 
+    // Pre-warm playback AudioContext inside the click gesture so the first audio packet plays with zero lag
+    try {
+      if (!studio.playCtx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        studio.playCtx = new AudioCtx({ sampleRate: 24000 });
+      }
+      if (studio.playCtx.state === "suspended") {
+        studio.playCtx.resume().catch(() => {});
+      }
+      studio.nextPlayTime = studio.playCtx.currentTime;
+    } catch (_) {}
+
     const tf = document.getElementById("vs-transcript");
     const af = document.getElementById("vs-actions");
-    if (tf) tf.innerHTML = `<div class="muted vs-empty">Connecting to Gemini Live API…</div>`;
-    if (af) af.innerHTML = `<div class="muted vs-empty">Waiting for agent tool calls &amp; created issues…</div>`;
+    if (tf) tf.innerHTML = `<div class="muted vs-empty">Dialling from ${_esc(callerPhone)} &amp; connecting to Gemini Live API…</div>`;
+    if (af) af.innerHTML = `<div class="muted vs-empty">Waiting for KBA security verification, agent tool calls &amp; created issues…</div>`;
 
-    setStatus("Connecting…", "warn");
+    setStatus(`Dialling ${callerPhone}…`, "warn");
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const actor = encodeURIComponent((window.state && window.state.actor) || localStorage.getItem("unstop.actor") || "ops.one");
-    const wsUrl = `${proto}//${window.location.host}/api/cms/v1/unhold/live/${encodeURIComponent(accountId)}?mode=${encodeURIComponent(mode)}&actor=${actor}&caller_verified=true`;
+    const actor = encodeURIComponent((window.state && window.state.actor) || localStorage.getItem("unhold.actor") || "ops.one");
+    const wsUrl = `${proto}//${window.location.host}/api/cms/v1/unhold/live?caller_phone=${encodeURIComponent(callerPhone)}&mode=${encodeURIComponent(mode)}&actor=${actor}`
+      + (document.getElementById("vs-language")?.value ? `&language=${encodeURIComponent(document.getElementById("vs-language").value)}` : "");
 
     const ws = new WebSocket(wsUrl);
     studio.ws = ws;
@@ -245,14 +262,23 @@
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg.type === "error") {
+        setStatus(`Call Rejected · ${msg.code || "Error"}`, "danger");
+        appendTranscript("SYSTEM", msg.message || "Unable to connect call.");
+        stopMic();
+        return;
+      }
       if (msg.type === "session") {
         studio.sessionId = msg.session_id;
+        studio.accountId = msg.account_id || null;
         updateButtons();
+        const callerTag = msg.caller_name ? `${msg.caller_name} (${msg.caller_phone || callerPhone})` : callerPhone;
+        const kbaTag = msg.kba_required ? " · KBA Security Pending" : "";
         const label = msg.engine === "gemini_live"
-          ? `LIVE · ${msg.model || "Gemini Live"} (${msg.session_id})`
-          : `Connected (Local Fallback · ${msg.session_id})`;
+          ? `LIVE · ${callerTag}${kbaTag}`
+          : `Connected (Local Fallback · ${callerTag})`;
         setStatus(label, msg.engine === "gemini_live" ? "ok" : "warn");
-        appendTranscript("SYSTEM", `Session ${msg.session_id} started (${msg.engine}${msg.model ? ` · ${msg.model}` : ""}). Speak into your mic or type below.`);
+        appendTranscript("SYSTEM", `Incoming call from ${callerTag} · Session ${msg.session_id} (${msg.engine}${msg.model ? ` · ${msg.model}` : ""}).${msg.kba_required ? " Security question verification required before account access." : ""}`);
       } else if (msg.type === "audio" && msg.data) {
         playPcm24kBase64(msg.data);
       } else if (msg.type === "interrupted") {
@@ -264,16 +290,19 @@
           appendTranscript("CUSTOMER", studio.inDraft);
           studio.inDraft = "";
         }
-      } else if (msg.type === "output_transcript" && msg.text) {
-        studio.outDraft += msg.text;
-        if (msg.finished) {
+      } else if (msg.type === "output_transcript") {
+        if (msg.text) studio.outDraft += msg.text;
+        if (msg.finished && studio.outDraft.trim()) {
           appendTranscript("AGENT", studio.outDraft);
           studio.outDraft = "";
         }
       } else if (msg.type === "text" && msg.text) {
         appendTranscript("AGENT", msg.text);
       } else if (msg.type === "tool") {
-        appendAction(msg.name, msg.result, msg.service_request_id);
+        appendAction(msg.name, msg.result, msg.service_request_id, msg.sr_alias);
+        if (msg.name === "verify_caller_security_answer" && msg.result && msg.result.verified) {
+          setStatus(`LIVE · Verified (${studio.callerPhone || "Caller"})`, "ok");
+        }
       } else if (msg.type === "turn_complete") {
         if (studio.inDraft.trim()) { appendTranscript("CUSTOMER", studio.inDraft); studio.inDraft = ""; }
         if (studio.outDraft.trim()) { appendTranscript("AGENT", studio.outDraft); studio.outDraft = ""; }
@@ -316,31 +345,42 @@
   }
 
   window.renderLiveVoiceStudioHtml = function renderLiveVoiceStudioHtml(accounts) {
-    const opts = (accounts || []).map((a) => {
-      const name = a.customer_name || a.full_name || a.account_id;
-      const prog = a.program_name || a.programme_code || "";
-      const dpd = a.dpd ? ` · ${a.dpd} DPD` : "";
-      return `<option value="${_esc(a.account_id)}">${_esc(name)} — ${_esc(prog)}${_esc(dpd)} (${_esc(a.account_id)})</option>`;
-    }).join("");
+    const seenPhones = new Set();
+    const quickCallers = [];
+    for (const a of (accounts || [])) {
+      const m = (a.mobile || "").trim();
+      if (m && !seenPhones.has(m)) {
+        seenPhones.add(m);
+        quickCallers.push({ mobile: m, name: a.customer_name || a.full_name || "Customer" });
+      }
+    }
+    const defaultPhone = quickCallers[0] ? quickCallers[0].mobile : "";
+    const chips = quickCallers.slice(0, 6).map((c) =>
+      `<button type="button" class="btn btn-quiet btn-sm" data-vs-pick-phone="${_esc(c.mobile)}" style="font-size:11px;padding:2px 8px;height:auto">${_esc(c.mobile)} · ${_esc(c.name)}</button>`
+    ).join(" ");
 
     return `
       <div class="card" id="live-voice-studio" style="margin-bottom:16px;border:1.5px solid var(--brand)">
         <div class="card-head">
           <div>
             <h2>Live Gemini Voice Studio</h2>
-            <p class="hint">Talk live with your microphone (16 kHz PCM → Gemini Live API → 24 kHz audio) and watch Queries, Service Requests &amp; Complaints get created in real time.</p>
+            <p class="hint">Dial in with a registered customer mobile number (no account selection needed). The agent authenticates the caller via a randomized security question before answering queries or processing requests.</p>
           </div>
           <span id="vs-status" class="mono" style="font-size:11.5px;padding:4px 10px;border-radius:99px;background:var(--paper);color:var(--ink-soft);font-weight:600">Idle · Ready</span>
         </div>
         <div class="grid grid-3" style="gap:10px;margin-bottom:12px">
-          <div class="field"><label>Customer Account</label>
-            <select id="vs-account">${opts || `<option value="">No accounts loaded</option>`}</select></div>
+          <div class="field"><label>Caller Mobile Number</label>
+            <input id="vs-phone" type="tel" value="${_esc(defaultPhone)}" placeholder="Enter 10-digit mobile e.g. 9810012345" autocomplete="off" />
+            ${chips ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px">${chips}</div>` : ""}
+          </div>
           <div class="field"><label>Agent Mode</label>
             <select id="vs-mode">
-              <option value="INBOUND">Inbound Support (Coordinator + Specialists)</option>
+              <option value="INBOUND">Inbound Support (Phone Auth + KBA + Specialists)</option>
               <option value="OUTBOUND_PRE_DUE_REMINDER">Outbound Pre-Due Reminder</option>
               <option value="OUTBOUND_COLLECTIONS_OTS">Outbound Collections / OTS</option>
             </select></div>
+          <div class="field"><label>Language</label>
+            <select id="vs-language">${typeof languageOptions === "function" ? languageOptions("", true) : `<option value="">Follow the customer</option>`}</select></div>
           <div class="field" style="display:flex;align-items:flex-end;gap:8px">
             <button class="btn" type="button" id="vs-start-btn">Start Live Voice Call</button>
             <button class="btn btn-secondary" type="button" id="vs-mute-btn" disabled>Mute Mic</button>
@@ -374,6 +414,12 @@
   document.addEventListener("click", (e) => {
     if (e.target.id === "vs-start-btn") { startCall(); return; }
     if (e.target.id === "vs-stop-btn") { stopCall(); return; }
+    const pick = e.target.closest("[data-vs-pick-phone]");
+    if (pick) {
+      const inp = document.getElementById("vs-phone");
+      if (inp) inp.value = pick.dataset.vsPickPhone || "";
+      return;
+    }
     if (e.target.id === "vs-mute-btn") {
       studio.muted = !studio.muted;
       updateButtons();
@@ -382,9 +428,11 @@
     }
     if (e.target.id === "vs-text-send") { sendTextTurn(); return; }
     if (e.target.id === "vs-view-session" && e.target.dataset.vsSession) {
-      if (typeof showCallDetail === "function") {
-        showCallDetail(e.target.dataset.vsSession);
-      }
+      const sid = e.target.dataset.vsSession;
+      if (typeof setView === "function") setView("calls");
+      setTimeout(() => {
+        if (typeof showCallDetail === "function") showCallDetail(sid);
+      }, 250);
     }
   });
 

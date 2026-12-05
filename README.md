@@ -190,6 +190,20 @@ held. Each agent turn is scored for confidence; two low turns in a row
 (below `CMS_AGENT_MIN_CONFIDENCE`, default 60) or a care signal hands the call to
 a person.
 
+**Languages** — the agents speak English, Hindi, Hinglish, Punjabi, Haryanvi,
+Marathi, Bengali, Tamil, Kannada and Telugu (`cms/domain/languages.py`). Each turn
+uses, in order: a language the operator forced (`language` on `/unhold/chat`, or
+`?language=` on the live websockets), the language of the customer's message, the
+one already in use on the session, the customer's saved preference, then English.
+The preference is set from Account 360 (language chip or More actions → Change
+language), by `PUT /accounts/{id}/language`, or by the agent when the customer asks,
+and applies to every product under the same relationship. Care signals are also
+caught in these languages, and the scripted care replies are spoken in the
+customer's language (`agents/multilingual.py`; these texts still need review by
+native speakers). Gemini Live uses each language's own speech locale; Haryanvi has
+none, so it uses Hindi speech with Haryanvi wording. Without a Gemini key, the
+fallback engine still replies in English.
+
 **Statement e-mails** — the only communications log. Each statement e-mail is
 logged with its delivery status and can be resent.
 

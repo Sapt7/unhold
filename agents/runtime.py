@@ -28,6 +28,7 @@ from agents.config import ADK_APP_NAME, ADK_LIVE_MODEL, ADK_TEXT_MODEL, has_gemi
 from agents.inbound import build_inbound_live_voice_agent, build_inbound_root_agent
 from agents.instructions import build_outbound_task_brief, build_program_policy_brief
 from agents import guardrails
+from agents.gateway import DEFAULT_GATEWAY
 from agents.outbound import risk_and_offers
 from agents.outbound import (build_collections_ots_agent, build_dispute_form_agent,
                              build_pre_due_reminder_agent, build_surplus_refund_agent)
@@ -35,8 +36,10 @@ from agents.tools import (
     CURRENT_AGENT_CODE,
     CURRENT_ACCOUNT_ID,
     CURRENT_CALLER_VERIFIED,
+    CURRENT_LIVE_KBA_REQUIRED,
     CURRENT_TURN_GUARD,
     CURRENT_VOICE_SESSION_ID,
+    _clear_kba_state,
     answer_customer_query,
     capture_beneficiary_bank_details,
     check_permissible_policy,
@@ -72,31 +75,31 @@ _SESSION_SERVICE = _build_session_service()
 _AGENT_META = {
     "INBOUND": (
         "adk.inbound",
-        "Unstop Inbound ADK Coordinator",
+        "Unhold Inbound ADK Coordinator",
         "Multi-agent inbound coordinator (Query, Request & Policy Gate, Dispute Specialists)",
         ["QUERY", "FEE_WAIVER", "LIMIT_INCREASE", "CARD_BLOCK", "CHARGEBACK", "FRAUD"],
     ),
     "PRE_DUE_REMINDER": (
         "outbound.predue",
-        "Unstop Pre-Due Reminder Agent",
+        "Unhold Pre-Due Reminder Agent",
         "Outbound payment reminder & Promise-to-Pay agent triggered N days before due date",
         ["PRE_DUE_REMINDER", "PTP_CAPTURE", "BILL_QUERY"],
     ),
     "COLLECTIONS_OTS": (
         "outbound.collections",
-        "Unstop Collections & OTS Agent",
+        "Unhold Collections & OTS Agent",
         "Bucket-driven delinquency collections & policy-gated One-Time Settlement agent",
         ["COLLECTIONS", "PTP_CAPTURE", "ONE_TIME_SETTLEMENT"],
     ),
     "SURPLUS_REFUND": (
         "outbound.surplus",
-        "Unstop Surplus Refund Agent",
+        "Unhold Surplus Refund Agent",
         "Outbound agent capturing beneficiary bank details when a surplus ages past the threshold",
         ["SURPLUS_REFUND", "BENEFICIARY_CAPTURE", "SURPLUS_WITHDRAWAL"],
     ),
     "DISPUTE_FORM": (
         "outbound.dispute",
-        "Unstop Dispute Form Agent",
+        "Unhold Dispute Form Agent",
         "Outbound agent completing the dispute form after a dispute is raised",
         ["DISPUTE_FORM", "CHARGEBACK", "UNRECOGNISED_AUTHORISATION"],
     ),
@@ -116,6 +119,15 @@ _AGENT_META["CV_COLLECTIONS"] = (
 )
 
 
+def _supported_languages() -> list[str]:
+    from cms.domain import languages
+
+    return [lang.label for lang in languages.LANGUAGES.values()]
+
+
+_SUPPORTED_LANGUAGES = _supported_languages()
+
+
 def _ensure_voice_agent(db, mode: str) -> VoiceAgent:
     code, name, persona, intents = _AGENT_META.get(mode, _AGENT_META["INBOUND"])
     agent = db.scalar(select(VoiceAgent).where(VoiceAgent.agent_code == code))
@@ -126,12 +138,14 @@ def _ensure_voice_agent(db, mode: str) -> VoiceAgent:
             agent_name=name,
             persona=persona,
             model=ADK_TEXT_MODEL,
-            languages=["en-IN", "hi-IN"],
+            languages=_SUPPORTED_LANGUAGES,
             handled_intents=intents,
             agent_status="ACTIVE",
         )
         db.add(agent)
         db.flush()
+    elif agent.languages != _SUPPORTED_LANGUAGES:
+        agent.languages = _SUPPORTED_LANGUAGES
     return agent
 
 
@@ -613,6 +627,28 @@ def _close_voice_session_sync(vs_id: str) -> None:
             vs.summary = f"Live call completed with {len(actions)} agent action(s): {', '.join(bits)}"[:400]
         if not vs.outcome:
             vs.outcome = "ESCALATED" if vs.escalated else "RESOLVED"
+        turns = list(
+            db.scalars(
+                select(VoiceTurn)
+                .where(VoiceTurn.session_id == vs_id)
+                .order_by(VoiceTurn.sequence_no.asc())
+            )
+        )
+        from agents.session_eval import assess_session
+
+        assess_session(vs, actions, turns)
+
+
+async def _set_session_state(adk_session, delta: dict[str, Any]) -> None:
+    """Update an existing ADK session's state (read by the instruction provider)."""
+    from google.adk.events import Event, EventActions
+
+    try:
+        await _SESSION_SERVICE.append_event(adk_session, Event(
+            author="system", invocation_id=new("operation"),
+            actions=EventActions(state_delta=delta)))
+    except Exception:  # the reply still follows the customer's language by instruction
+        logger.exception("could not update agent session state %s", delta)
 
 
 def _record_turn_sync(vs_id: str, speaker: str, text: str,
@@ -657,8 +693,13 @@ async def run_agent_turn(
     mode: str = "INBOUND",
     task_id: str | None = None,
     caller_verified: bool = False,
+    language: str | None = None,
 ) -> dict[str, Any]:
-    """Run one customer turn through the Google ADK multi-agent system (or local fallback)."""
+    """Run one customer turn through the Google ADK multi-agent system (or local fallback).
+
+    ``language`` forces a reply language; otherwise it follows the customer's
+    message, the language already in use, then their saved preference.
+    """
     mode_u = mode.upper()
     vs_id, agent_code = await asyncio.to_thread(
         _ensure_voice_session,
@@ -686,7 +727,9 @@ async def run_agent_turn(
         recorded_calls: list[dict[str, Any]] = []
         reply_text = ""
 
-        check = await asyncio.to_thread(guardrails.begin_turn, account_id, vs_id, message)
+        lang = await asyncio.to_thread(DEFAULT_GATEWAY.session_language, account_id, vs_id,
+                                       message, language)
+        check = await asyncio.to_thread(guardrails.begin_turn, account_id, vs_id, message, lang)
         tok_guard = CURRENT_TURN_GUARD.set(check.guard)
         if check.care_reply:
             # A high-severity care signal: no automation on this turn.
@@ -711,8 +754,11 @@ async def run_agent_turn(
                         "account_id": account_id,
                         "program_policy_brief": policy_brief,
                         "outbound_task_brief": task_brief,
+                        "language": lang,
                     },
                 )
+            elif adk_session.state.get("language") != lang:
+                await _set_session_state(adk_session, {"language": lang})
             from google.adk.agents.run_config import RunConfig
 
             content = types.Content(role="user", parts=[types.Part(text=message)])
@@ -764,6 +810,7 @@ async def run_agent_turn(
             "tool_traces": tool_traces,
             "logged_actions": logged_actions,
             "confidence": confidence,
+            "language": lang,
         }
     finally:
         CURRENT_TURN_GUARD.set(None)
@@ -781,8 +828,14 @@ async def run_live_voice_session(
     mode: str = "INBOUND",
     task_id: str | None = None,
     caller_verified: bool = False,
+    caller_phone: str | None = None,
+    caller_name: str | None = None,
+    language: str | None = None,
 ) -> None:
-    """Phase 2: Real-time bidirectional voice bridge using Google ADK + Gemini Live API."""
+    """Phase 2: Real-time bidirectional voice bridge using Google ADK + Gemini Live API.
+
+    The call opens in ``language`` if given, else the customer's saved preference.
+    """
     await websocket.accept()
     mode_u = mode.upper()
     vs_id, agent_code = await asyncio.to_thread(
@@ -796,13 +849,24 @@ async def run_live_voice_session(
     tok_sid = CURRENT_VOICE_SESSION_ID.set(vs_id)
     tok_agent = CURRENT_AGENT_CODE.set(agent_code)
     tok_ver = CURRENT_CALLER_VERIFIED.set(bool(caller_verified))
+    tok_kba = CURRENT_LIVE_KBA_REQUIRED.set(not bool(caller_verified))
     tok_acc = CURRENT_ACCOUNT_ID.set(account_id)
+    from cms.domain import languages as _languages
+
+    lang = await asyncio.to_thread(DEFAULT_GATEWAY.session_language, account_id, vs_id,
+                                   None, language)
+    speech = _languages.get(lang)
 
     try:
         if not has_gemini_api_key():
             await websocket.send_json({
                 "type": "session",
                 "session_id": vs_id,
+                "account_id": account_id,
+                "caller_phone": caller_phone,
+                "caller_name": caller_name,
+                "kba_required": not bool(caller_verified),
+                "language": lang,
                 "engine": "local_fallback",
                 "notice": "Set GEMINI_API_KEY in .env to enable native Gemini Live audio streaming. Text messages over WebSocket still execute live CMS tools.",
             })
@@ -818,6 +882,7 @@ async def run_live_voice_session(
                         mode=mode_u,
                         task_id=task_id,
                         caller_verified=caller_verified,
+                        language=language,
                     )
                     await websocket.send_json({"type": "text", "text": res["reply"]})
                     for tr in res["tool_traces"]:
@@ -827,13 +892,33 @@ async def run_live_voice_session(
         await websocket.send_json({
             "type": "session",
             "session_id": vs_id,
+            "account_id": account_id,
+            "caller_phone": caller_phone,
+            "caller_name": caller_name,
+            "kba_required": not bool(caller_verified),
+            "language": lang,
+            "speech_code": speech.speech_code,
             "engine": "gemini_live",
             "model": ADK_LIVE_MODEL,
         })
         agent = _build_agent(mode_u, live=True, task_id=task_id)
         runner = Runner(agent=agent, app_name=ADK_APP_NAME, session_service=_SESSION_SERVICE)
-        policy_brief = await asyncio.to_thread(build_program_policy_brief, account_id)
-        task_brief = await asyncio.to_thread(build_outbound_task_brief, task_id) if task_id else ""
+
+        def _preselect_kba():
+            from agents.tools import init_kba_session
+
+            return init_kba_session(
+                vs_id,
+                account_id,
+                required=not bool(caller_verified),
+                verified=bool(caller_verified),
+            )
+
+        policy_brief, task_brief, init_kba = await asyncio.gather(
+            asyncio.to_thread(build_program_policy_brief, account_id),
+            asyncio.to_thread(build_outbound_task_brief, task_id) if task_id else asyncio.sleep(0, result=""),
+            asyncio.to_thread(_preselect_kba),
+        )
         await _SESSION_SERVICE.create_session(
             app_name=ADK_APP_NAME,
             user_id=account_id,
@@ -843,15 +928,26 @@ async def run_live_voice_session(
                 "program_policy_brief": policy_brief,
                 "outbound_task_brief": task_brief,
                 "is_live_voice": True,
+                "language": lang,
+                "initial_kba_question": init_kba,
             },
         )
         queue = LiveRequestQueue()
+        # Proactively trigger an instant opening greeting so the caller hears the agent immediately
+        # without waiting for VAD silence or an extra tool round-trip.
+        kickoff = (
+            "The call has just connected. Immediately greet the caller warmly in one short sentence "
+            "and ask the pre-selected first security question from your instructions right away."
+            if init_kba
+            else "The call has just connected. Immediately greet the caller warmly in one short sentence and ask how you can help."
+        ) + f" Speak {speech.label}."
+        queue.send_content(types.Content(role="user", parts=[types.Part(text=kickoff)]))
         from agents.config import build_live_speech_config
 
         run_config = RunConfig(
             streaming_mode=StreamingMode.BIDI,
             response_modalities=["AUDIO"],
-            speech_config=build_live_speech_config(),
+            speech_config=build_live_speech_config(speech.speech_code),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )
@@ -889,13 +985,17 @@ async def run_live_voice_session(
                 # Capture native input/output speech transcriptions from Gemini Live API
                 in_tr = getattr(event, "input_transcription", None)
                 if in_tr and getattr(in_tr, "text", None):
-                    in_buf.append(in_tr.text)
-                    await websocket.send_json({
-                        "type": "input_transcript",
-                        "text": in_tr.text,
-                        "finished": bool(getattr(in_tr, "finished", False)),
-                    })
-                    if getattr(in_tr, "finished", False):
+                    finished_in = bool(getattr(in_tr, "finished", False))
+                    if finished_in and in_buf and in_tr.text.strip() == "".join(in_buf).strip():
+                        pass
+                    else:
+                        in_buf.append(in_tr.text)
+                        await websocket.send_json({
+                            "type": "input_transcript",
+                            "text": in_tr.text,
+                            "finished": finished_in,
+                        })
+                    if finished_in:
                         full_in = "".join(in_buf).strip()
                         in_buf.clear()
                         if full_in:
@@ -903,13 +1003,21 @@ async def run_live_voice_session(
 
                 out_tr = getattr(event, "output_transcription", None)
                 if out_tr and getattr(out_tr, "text", None):
-                    out_buf.append(out_tr.text)
-                    await websocket.send_json({
-                        "type": "output_transcript",
-                        "text": out_tr.text,
-                        "finished": bool(getattr(out_tr, "finished", False)),
-                    })
-                    if getattr(out_tr, "finished", False):
+                    finished_out = bool(getattr(out_tr, "finished", False))
+                    if finished_out and out_buf and out_tr.text.strip() == "".join(out_buf).strip():
+                        await websocket.send_json({
+                            "type": "output_transcript",
+                            "text": "",
+                            "finished": True,
+                        })
+                    else:
+                        out_buf.append(out_tr.text)
+                        await websocket.send_json({
+                            "type": "output_transcript",
+                            "text": out_tr.text,
+                            "finished": finished_out,
+                        })
+                    if finished_out:
                         full_out = "".join(out_buf).strip()
                         out_buf.clear()
                         if full_out:
@@ -933,13 +1041,16 @@ async def run_live_voice_session(
                             fr = part.function_response
                             resp_obj = fr.response if isinstance(fr.response, dict) else {"result": fr.response}
                             sr_id = resp_obj.get("service_request_id")
+                            sr_alias = resp_obj.get("sr_alias") or (f"SR-{resp_obj['request_number']}" if resp_obj.get("request_number") else sr_id)
                             await websocket.send_json({
                                 "type": "tool",
                                 "name": fr.name,
                                 "result": resp_obj,
                                 "service_request_id": sr_id,
+                                "sr_alias": sr_alias,
+                                "request_number": resp_obj.get("request_number"),
                             })
-                            summary_txt = f"[TOOL {fr.name}]" + (f" created {sr_id}" if sr_id else "")
+                            summary_txt = f"[TOOL {fr.name}]" + (f" created {sr_alias}" if sr_alias else "")
                             await asyncio.to_thread(_append_voice_turn_sync, vs_id, "SYSTEM", summary_txt)
 
                 if getattr(event, "turn_complete", False):
@@ -971,7 +1082,9 @@ async def run_live_voice_session(
         pass
     finally:
         await asyncio.to_thread(_close_voice_session_sync, vs_id)
+        _clear_kba_state(vs_id)
         CURRENT_VOICE_SESSION_ID.reset(tok_sid)
         CURRENT_AGENT_CODE.reset(tok_agent)
         CURRENT_CALLER_VERIFIED.reset(tok_ver)
+        CURRENT_LIVE_KBA_REQUIRED.reset(tok_kba)
         CURRENT_ACCOUNT_ID.reset(tok_acc)

@@ -375,13 +375,13 @@ DEFAULT_TEAMS: list[tuple[str, str, str, str]] = [
 
 # (user_code, full_name, email, team_code_or_none, direct_role_code_or_none)
 DEFAULT_USERS: list[tuple[str, str, str, str | None, str | None]] = [
-    ("admin", "Platform Admin", "admin@unstop.bank", None, "ADMIN"),
-    ("crm.agent", "Support Agent", "agent@unstop.bank", "SUPPORT_DESK", None),
-    ("ops.approver", "Operations Approver", "approver@unstop.bank", "OPS_DESK", None),
-    ("risk.lead", "Risk & Fraud Lead", "risk@unstop.bank", None, "RISK_LEAD"),
-    ("collections.mgr", "Collections Manager", "collections@unstop.bank", None, "COLLECTIONS"),
-    ("product.maker", "Product Maker", "maker@unstop.bank", "PRODUCT_MAKERS", None),
-    ("product.checker", "Product Checker", "checker@unstop.bank", "PRODUCT_CHECKERS", None),
+    ("admin", "Platform Admin", "admin@unhold.bank", None, "ADMIN"),
+    ("crm.agent", "Support Agent", "agent@unhold.bank", "SUPPORT_DESK", None),
+    ("ops.approver", "Operations Approver", "approver@unhold.bank", "OPS_DESK", None),
+    ("risk.lead", "Risk & Fraud Lead", "risk@unhold.bank", None, "RISK_LEAD"),
+    ("collections.mgr", "Collections Manager", "collections@unhold.bank", None, "COLLECTIONS"),
+    ("product.maker", "Product Maker", "maker@unhold.bank", "PRODUCT_MAKERS", None),
+    ("product.checker", "Product Checker", "checker@unhold.bank", "PRODUCT_CHECKERS", None),
 ]
 
 

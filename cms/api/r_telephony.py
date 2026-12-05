@@ -77,9 +77,9 @@ async def twilio_inbound_twiml(
     cfg = twilio_config_status(base_url=str(request.base_url).rstrip("/"))
     stream_url = cfg["webhooks"]["media_stream_wss"]
     greeting = (
-        f"Welcome {customer_name}, connecting you to Unstop AI voice support."
+        f"Welcome {customer_name}, connecting you to Unhold AI voice support."
         if customer_name
-        else "Connecting you to Unstop AI voice support."
+        else "Connecting you to Unhold AI voice support."
     )
     params_xml = [
         f'<Parameter name="account_id" value="{xml_escape(resolved_account_id)}" />',

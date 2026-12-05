@@ -1,7 +1,7 @@
 """Bring an existing demo database up to date for the voice platforms, non-destructively.
 
 * creates any missing tables (collections voice, offer voice);
-* adds missing columns to existing cv_* tables (SQLite ALTER TABLE ADD COLUMN);
+* adds missing columns to existing tables (SQLite ALTER TABLE ADD COLUMN);
 * adds new RBAC modules to stored roles from their presets.
 
 Never drops or rewrites data. Safe to run repeatedly.
@@ -34,7 +34,7 @@ def main() -> None:
     added = []
     with engine.begin() as conn:
         for table in Base.metadata.sorted_tables:
-            if not table.name.startswith("cv_") or table.name in created:
+            if table.name in created:
                 continue
             have = {c["name"] for c in inspect(conn).get_columns(table.name)}
             for col in table.columns:
@@ -57,7 +57,7 @@ def main() -> None:
         for r in s.scalars(select(AccessRole)):
             p = dict(r.permissions or {})
             src = presets.get(r.role_code) or {}
-            missing = [m for m in NEW_MODULES if m not in p]
+            missing = [m for m in (set(src) | NEW_MODULES) if m not in p]
             for m in missing:
                 p[m] = src.get(m) or {"enabled": False, "features": {}}
             if missing:

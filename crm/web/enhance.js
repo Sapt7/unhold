@@ -164,7 +164,7 @@ limitsCard = function limitsCardWB(c) {
       <div class="list-row"><span class="k">Cash limit</span><span class="v">${money(l.cash_total_paise)}</span></div>
       <div class="list-row"><span class="k">Cash available</span><span class="v strong">${money(l.cash_open_to_buy_paise)}</span></div>
     </div>
-    <details class="unstop-expand" style="margin-top:10px"><summary>Holds (${money(holds.reduce((a, [, v]) => a + (v || 0), 0))})</summary>
+    <details class="unhold-expand" style="margin-top:10px"><summary>Holds (${money(holds.reduce((a, [, v]) => a + (v || 0), 0))})</summary>
       <div class="expand-body">${holds.map(([k, v]) => `<div class="list-row"><span class="k">${k}</span><span class="v">${money(v)}</span></div>`).join("")}
       <p class="hint">Available = limit − used − holds.</p></div></details>
   </div>`;
@@ -479,7 +479,17 @@ document.addEventListener("click", async (e) => {
     return;
   }
   const sess = e.target.closest("[data-call-session]");
-  if (sess) { setView("calls"); setTimeout(() => showCallDetail(sess.dataset.callSession), 400); return; }
+  if (sess) {
+    e.preventDefault();
+    e.stopPropagation();
+    const sid = sess.dataset.callSession;
+    state.selectedCallId = sid;
+    state._openingCall = true;
+    setView("calls");
+    state._openingCall = false;
+    showCallDetail(sid);
+    return;
+  }
   const goReq = e.target.closest("[data-go-request]");
   if (goReq) { setView("requests"); setTimeout(() => openRequest(goReq.dataset.goRequest), 400); return; }
   const bank = e.target.closest("[data-outbound-bank]");
@@ -515,7 +525,7 @@ const TX_COLUMNS = [
   ["due", "Due"], ["book", "Book date"], ["value", "Value date"], ["billed", "Bill status"], ["merchant", "Merchant / narrative"], ["actions", "Actions"],
 ];
 function txCols() {
-  try { return JSON.parse(localStorage.getItem("unstop.txcols")) || ["code", "type", "drcr", "amount", "due", "value", "billed", "merchant", "actions"]; }
+  try { return JSON.parse(localStorage.getItem("unhold.txcols")) || ["code", "type", "drcr", "amount", "due", "value", "billed", "merchant", "actions"]; }
   catch { return ["code", "type", "drcr", "amount", "due", "value", "billed", "merchant", "actions"]; }
 }
 
@@ -630,7 +640,7 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("change", (e) => {
   if (e.target.matches("[data-txcol]")) {
     const cols = Array.from(document.querySelectorAll("[data-txcol]")).filter((x) => x.checked).map((x) => x.dataset.txcol);
-    try { localStorage.setItem("unstop.txcols", JSON.stringify(cols)); } catch { /* ignore */ }
+    try { localStorage.setItem("unhold.txcols", JSON.stringify(cols)); } catch { /* ignore */ }
     renderAccountPanel().then(() => { const m = $("#tx-colpick"); if (m) m.hidden = false; });
   }
   if (e.target.id === "tx-system") { state.showSystemBooks = e.target.checked; renderAccountPanel(); }
@@ -656,9 +666,10 @@ document.addEventListener("click", (e) => {
 
 /* ---------------- Service requests ---------------- */
 
-const SR_QUICK = [["open", "All open"], ["mine", "Mine"], ["unassigned", "Unassigned"], ["breached", "SLA breached"], ["at_risk", "At risk"], ["escalated", "Escalated"], ["all", "Everything"]];
+const SR_QUICK = [["open", "All open"], ["closed", "Closed"], ["mine", "Mine"], ["unassigned", "Unassigned"], ["breached", "SLA breached"], ["at_risk", "At risk"], ["escalated", "Escalated"], ["all", "Everything"]];
 
 loadRequests = async function loadRequestsWB() {
+  if (state._openingRequest) return;
   const body = $("#requests-body");
   if (body && !state.requests?.length) body.innerHTML = skeleton("kpis") + skeleton("table", 8);
   try {
@@ -671,13 +682,14 @@ loadRequests = async function loadRequestsWB() {
     state.requestSummary = summary;
     state.teams = teams.items || [];
     state.teamNames = Object.fromEntries(state.teams.map((t) => [t.team_id, t.team_code]));
-    renderRequests(summary);
-  } catch (e) { if (body) body.innerHTML = errorCard(e, "requests"); }
+    if (!state.selectedRequestId) renderRequests(summary);
+  } catch (e) { if (body && !state.selectedRequestId) body.innerHTML = errorCard(e, "requests"); }
 };
 
 function srMatchesQuick(r, quick) {
   const open = !["RESOLVED", "REJECTED", "CANCELLED"].includes(r.status);
   switch (quick) {
+    case "closed": return !open;
     case "mine": return open && r.assigned_to === currentActor();
     case "unassigned": return open && !r.assigned_to;
     case "breached": return open && r.sla_state === "BREACHED";
@@ -704,13 +716,18 @@ renderRequestRows = function renderRequestRowsWB() {
       if (!q.split(/\s+/).every((t) => hay.includes(t))) return false;
     }
     return true;
-  }).sort((a, b) => (a.sla_remaining_minutes ?? 1e9) - (b.sla_remaining_minutes ?? 1e9));
+  }).sort((a, b) => {
+    if (quick === "closed" || quick === "all") {
+      return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
+    }
+    return (a.sla_remaining_minutes ?? 1e9) - (b.sla_remaining_minutes ?? 1e9);
+  });
   $("#sr-count").textContent = `${rows.length} of ${(state.requests || []).length}`;
   const me = currentActor();
   tbody.innerHTML = rows.map((r) => `
     <tr class="row-link ${r.sla_state === "BREACHED" ? "row-overdue" : r.sla_state === "AT_RISK" ? "row-risk" : r.assigned_to === me ? "row-mine" : ""}" tabindex="0" data-request="${esc(r.service_request_id)}">
-      <td class="mono strong">#${esc(r.number || r.service_request_id)}</td>
-      <td class="mono">${r.account_number ? `#${esc(r.account_number)}` : "—"}</td>
+      <td class="mono strong"><a href="#" class="entity-link" data-open-sr="${esc(r.service_request_id)}">${r.number ? `SR-${esc(r.number)}` : esc(r.service_request_id)}</a></td>
+      <td class="mono">${r.account_id ? `<a href="#/support/${esc(r.account_id)}" class="entity-link" data-open-acct="${esc(r.account_id)}">${r.account_number ? `#${esc(r.account_number)}` : esc(r.account_id.slice(0, 12) + "…")}</a>` : "—"}</td>
       <td><div class="strong">${esc(shortRequestType(r.type))}</div><div class="muted" style="font-size:11px">${esc(humanize(r.category))} · ${esc(r.workflow_type || "—")}</div></td>
       <td>${esc(humanize(state.teamNames?.[r.assigned_team_id] || "—"))}<div class="muted" style="font-size:11px">${r.assigned_to ? esc(r.assigned_to) : "Unassigned"}</div></td>
       <td>${badge(r.status)}</td>
@@ -727,10 +744,10 @@ renderRequests = function renderRequestsWB(summary) {
   $("#requests-body").innerHTML = `
     <div class="kpis">
       <button class="kpi" data-sr-quick="open"><span class="l">Open</span><span class="v">${summary.open ?? cnt("open")}</span><span class="n">${summary.by_status?.PENDING_APPROVAL || 0} waiting on approval</span></button>
+      <button class="kpi ok" data-sr-quick="closed"><span class="l">Closed</span><span class="v">${cnt("closed")}</span><span class="n">${summary.by_category?.QUERY || 0} queries auto-resolved</span></button>
       <button class="kpi" data-sr-quick="mine"><span class="l">Assigned to me</span><span class="v">${summary.assigned_to_me ?? cnt("mine")}</span><span class="n">${currentActor()}</span></button>
       <button class="kpi ${summary.sla_breached ? "bad" : "ok"}" data-sr-quick="breached"><span class="l">SLA breached</span><span class="v">${summary.sla_breached}</span><span class="n">${summary.sla_at_risk || 0} at risk</span></button>
       <button class="kpi ${summary.unassigned ? "warn" : ""}" data-sr-quick="unassigned"><span class="l">Unassigned</span><span class="v">${summary.unassigned ?? cnt("unassigned")}</span><span class="n">Needs an owner</span></button>
-      <button class="kpi" data-sr-quick="escalated"><span class="l">Escalated</span><span class="v">${summary.escalated ?? cnt("escalated")}</span><span class="n">Bumped up the ladder</span></button>
     </div>
     <div class="card" style="padding:0">
       <div class="toolbar" style="padding:12px 14px 0">
@@ -828,8 +845,8 @@ renderOpsPendingRows = function renderOpsPendingRowsWB() {
     const own = r.created_by === me;
     return `<tr class="row-link ${r.sla_state === "BREACHED" ? "row-overdue" : r.sla_state === "AT_RISK" ? "row-risk" : ""}" tabindex="0" data-ops-sr-open="${esc(r.service_request_id)}">
       <td data-stop="1">${canBulk && !own ? `<input type="checkbox" aria-label="Select request ${esc(r.number)}" data-ops-sel="${esc(r.service_request_id)}" ${state.opsSelected.has(r.service_request_id) ? "checked" : ""}/>` : ""}</td>
-      <td class="mono strong">#${esc(r.number || r.service_request_id)}</td>
-      <td class="mono">${r.account_number ? `#${esc(r.account_number)}` : "—"}</td>
+      <td class="mono strong"><a href="#" class="entity-link" data-open-sr="${esc(r.service_request_id)}">${r.number ? `SR-${esc(r.number)}` : esc(r.service_request_id)}</a></td>
+      <td class="mono">${r.account_id ? `<a href="#/support/${esc(r.account_id)}" class="entity-link" data-open-acct="${esc(r.account_id)}">${r.account_number ? `#${esc(r.account_number)}` : esc(r.account_id.slice(0, 12) + "…")}</a>` : "—"}</td>
       <td><div class="strong">${esc(shortRequestType(r.type))}</div><div class="muted" style="font-size:11px">${esc(r.subject || "")}</div></td>
       <td>${esc(r.created_by)}${own ? ` <span class="badge plain" title="Maker cannot approve their own request">you</span>` : ""}</td>
       <td class="muted">${esc(ageWords(r.created_at))}</td>
@@ -1167,7 +1184,190 @@ renderPrograms = async function renderProgramsWB() {
 
 /* ---------------- Voice: filters, trends, transcripts ---------------- */
 
+/* ---------------- Voice Agents: List & Detail Pages ---------------- */
+
+const SPECIALIST_LABELS = {
+  "adk.inbound": "Coordinator",
+  "adk.query_specialist": "Query Specialist",
+  "adk.support_specialist": "Support Specialist",
+  "adk.complaint_specialist": "Complaint Specialist",
+  "adk.predue": "Pre-Due Agent",
+  "adk.collections": "Collections Agent",
+};
+
+async function openAgentByIdOrCode(idOrCode) {
+  if (!idOrCode) return;
+  let targetId = idOrCode;
+  if (!String(idOrCode).startsWith("agt_")) {
+    const data = await api(`${CMS}/unhold/agents`).catch(() => ({ items: [] }));
+    const match = (data.items || []).find((a) => a.code === idOrCode || a.voice_agent_id === idOrCode);
+    if (match) targetId = match.voice_agent_id;
+  }
+  if (state.view !== "agents" && typeof setView === "function") setView("agents");
+  setTimeout(() => showAgentDetail(targetId), 60);
+}
+
+function refEntityLink(refType, refId, label) {
+  if (!refId) return "—";
+  const text = label || refId;
+  if (["SERVICE_REQUEST", "QUERY", "COMPLAINT"].includes((refType || "").toUpperCase()) || String(refId).startsWith("sr_")) {
+    return `<a href="#" class="entity-link mono" data-open-sr="${esc(refId)}">${esc(text)}</a>`;
+  }
+  if ((refType || "").toUpperCase() === "ACCOUNT" || String(refId).startsWith("acc_")) {
+    return `<a href="#/support/${esc(refId)}" class="entity-link mono" data-open-acct="${esc(refId)}">${esc(text)}</a>`;
+  }
+  return `<span class="mono">${esc(text)}</span>`;
+}
+
+renderAgents = async function renderAgentsWB() {
+  const body = $("#agents-body");
+  if (!body) return;
+  body.innerHTML = skeleton("table", 6);
+  const data = await api(`${CMS}/unhold/agents`).catch(() => ({ items: [] }));
+  const items = data.items || [];
+  const roleTone = (r) => (r === "COORDINATOR" ? "info" : (r === "SPECIALIST" ? "ok" : "warn"));
+
+  body.innerHTML = `
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-head" style="padding:14px 16px 12px;margin:0;border-bottom:1px solid var(--line)">
+        <div>
+          <h2 style="margin:0">Unhold Voice Agents</h2>
+          <p class="hint">Click any agent to inspect its sessions, delegated actions, confidence, and human QA ratings.</p>
+        </div>
+        <span class="mono muted">${items.length} agents</span>
+      </div>
+      <div class="table-wrap"><table class="data">
+        <thead><tr>
+          <th style="white-space:nowrap">Agent</th>
+          <th style="white-space:nowrap">Role</th>
+          <th style="white-space:nowrap">Model</th>
+          <th class="num" style="white-space:nowrap">Sessions</th>
+          <th class="num" style="white-space:nowrap">Actions</th>
+          <th class="num" style="white-space:nowrap">Containment</th>
+          <th class="num" style="white-space:nowrap">Avg Confidence</th>
+          <th style="white-space:nowrap">Human Eval</th>
+          <th style="white-space:nowrap">Last Active</th>
+        </tr></thead>
+        <tbody>${items.map((a) => `
+          <tr class="row-link" tabindex="0" data-agent-detail="${esc(a.voice_agent_id)}">
+            <td><div class="strong"><a href="#" class="entity-link" data-agent-detail="${esc(a.voice_agent_id)}">${esc(a.name)}</a></div><div class="muted mono" style="font-size:11px">${esc(a.code)}</div></td>
+            <td style="white-space:nowrap">${badge(humanize(a.role || "AGENT"), roleTone(a.role))}</td>
+            <td class="mono muted" style="font-size:11.5px;white-space:nowrap">${esc(a.model || "—")}</td>
+            <td class="num strong" style="white-space:nowrap">${a.sessions || 0}</td>
+            <td class="num strong" style="white-space:nowrap">${a.actions || 0}</td>
+            <td class="num" style="white-space:nowrap">${a.containment_pct != null ? `${a.containment_pct}%` : "—"}</td>
+            <td class="num" style="white-space:nowrap">${a.avg_confidence_pct != null ? badge(`${a.avg_confidence_pct}%`, a.avg_confidence_pct >= 85 ? "ok" : "warn") : "—"}</td>
+            <td style="white-space:nowrap">${a.avg_human_rating != null ? badge(`★ ${a.avg_human_rating}/5 (${a.evaluated_sessions})`, "ok") : `<span class="muted">—</span>`}</td>
+            <td class="muted" style="white-space:nowrap">${a.last_active_at ? shortDateTime(a.last_active_at) : "Never"}</td>
+          </tr>`).join("")
+          || `<tr><td colspan="9" class="muted" style="padding:16px">No voice agents configured.</td></tr>`}</tbody>
+      </table></div>
+    </div>`;
+};
+
+async function showAgentDetail(agentId) {
+  const body = $("#agents-body");
+  if (!body) return;
+  body.innerHTML = skeleton("kpis") + skeleton("table", 6);
+  const data = await api(`${CMS}/unhold/agents/${encodeURIComponent(agentId)}`);
+  const a = data.agent;
+  const sessions = data.sessions || [];
+  const actions = data.actions || [];
+  const roleTone = (r) => (r === "COORDINATOR" ? "info" : (r === "SPECIALIST" ? "ok" : "warn"));
+
+  body.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;gap:10px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button class="btn btn-secondary btn-sm" type="button" data-agent-back="1">← Back to Voice Agents</button>
+        <span class="mono muted" style="font-size:12px">${esc(a.code)}</span>
+      </div>
+      <div class="btn-row">
+        ${badge(humanize(a.role || "AGENT"), roleTone(a.role))}
+        ${badge(a.status || "ACTIVE", "ok")}
+        <span class="mono muted" style="font-size:12px">${esc(a.model || "")}</span>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head" style="margin-bottom:8px">
+        <div>
+          <h2>${esc(a.name)}</h2>
+          <p class="hint">${esc(a.persona || "")}</p>
+        </div>
+        <div class="btn-row">${(a.languages || []).map((l) => badge(l, "plain")).join(" ")}</div>
+      </div>
+      <div class="kpis" style="margin-bottom:0">
+        <div class="kpi"><span class="l">Sessions</span><span class="v">${a.sessions || 0}</span><span class="n">${a.completed || 0} completed · ${a.escalated || 0} escalated</span></div>
+        <div class="kpi ok"><span class="l">Actions Executed</span><span class="v">${a.actions || 0}</span><span class="n">${Object.entries(a.actions_by_type || {}).map(([k, v]) => `${humanize(k)}: ${v}`).join(" · ") || "No actions yet"}</span></div>
+        <div class="kpi"><span class="l">Containment &amp; Confidence</span><span class="v">${a.containment_pct != null ? `${a.containment_pct}%` : "—"}</span><span class="n">Avg confidence: ${a.avg_confidence_pct != null ? `${a.avg_confidence_pct}%` : "—"}</span></div>
+        <div class="kpi"><span class="l">CSAT &amp; Human Eval</span><span class="v">${a.avg_human_rating != null ? `★ ${a.avg_human_rating}/5` : (a.avg_csat != null ? `${a.avg_csat}/5` : "—")}</span><span class="n">${a.evaluated_sessions || 0} human evals · Agent CSAT ${a.avg_csat != null ? `${a.avg_csat}/5` : "—"}</span></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;padding:0;overflow:hidden">
+      <div class="card-head" style="padding:14px 16px 12px;margin:0;border-bottom:1px solid var(--line)">
+        <h3 style="margin:0">Sessions (${sessions.length})</h3>
+        <span class="muted" style="font-size:12px">Click any session to open its full transcript &amp; evaluation page</span>
+      </div>
+      <div class="table-wrap"><table class="data">
+        <thead><tr>
+          <th style="white-space:nowrap">Session</th>
+          <th style="white-space:nowrap">Account</th>
+          <th style="white-space:nowrap">Direction</th>
+          <th style="white-space:nowrap">Outcome</th>
+          <th style="white-space:nowrap">Mood</th>
+          <th class="num" style="white-space:nowrap">Agent CSAT</th>
+          <th style="white-space:nowrap">Human Eval</th>
+          <th class="num" style="white-space:nowrap">Duration</th>
+        </tr></thead>
+        <tbody>${sessions.map((s) => `
+          <tr class="row-link" data-call-session="${esc(s.session_id)}">
+            <td style="white-space:nowrap"><a href="#" class="entity-link" data-call-session="${esc(s.session_id)}">${shortDateTime(s.started_at)}</a><div class="muted mono" style="font-size:11px">${esc(s.session_id.slice(0, 14))}…</div></td>
+            <td style="white-space:nowrap">${s.account_id ? `<a href="#/support/${esc(s.account_id)}" class="entity-link mono" data-open-acct="${esc(s.account_id)}">${esc(s.account_id.slice(0, 14))}…</a>` : "—"}</td>
+            <td style="white-space:nowrap">${esc(humanize(s.direction || "INBOUND"))}</td>
+            <td style="white-space:nowrap">${badge(s.outcome || s.status, s.escalated ? "warn" : "ok")}</td>
+            <td style="white-space:nowrap">${esc(humanize(s.overall_mood || s.sentiment || "—"))}</td>
+            <td class="num" style="white-space:nowrap">${s.agent_csat_score != null ? `<strong>${s.agent_csat_score}/5</strong>` : "—"}</td>
+            <td style="white-space:nowrap">${s.human_eval_rating ? badge(`★ ${s.human_eval_rating}/5`, "ok") : `<span class="muted">Pending</span>`}</td>
+            <td class="num" style="white-space:nowrap">${Math.floor((s.duration_seconds || 0) / 60)}m ${(s.duration_seconds || 0) % 60}s</td>
+          </tr>`).join("")
+          || `<tr><td colspan="8" class="muted" style="padding:16px">No sessions handled by this agent yet.</td></tr>`}</tbody>
+      </table></div>
+    </div>
+
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="card-head" style="padding:14px 16px 12px;margin:0;border-bottom:1px solid var(--line)">
+        <h3 style="margin:0">Actions Executed (${actions.length})</h3>
+        <span class="mono muted">${actions.length} recent actions</span>
+      </div>
+      <div class="table-wrap"><table class="data">
+        <thead><tr>
+          <th style="white-space:nowrap">When</th>
+          <th style="white-space:nowrap">Action</th>
+          <th style="white-space:nowrap">Session</th>
+          <th style="white-space:nowrap">Entity / Ref</th>
+          <th>Description</th>
+          <th class="num" style="white-space:nowrap">Confidence</th>
+          <th class="num" style="white-space:nowrap">Amount</th>
+        </tr></thead>
+        <tbody>${actions.map((act) => `
+          <tr class="row-link" data-call-session="${esc(act.session_id)}">
+            <td class="muted mono" style="white-space:nowrap">${shortDateTime(act.acted_at)}</td>
+            <td class="strong" style="white-space:nowrap">${esc(humanize(act.action_type))}</td>
+            <td style="white-space:nowrap"><a href="#" class="entity-link mono" data-call-session="${esc(act.session_id)}">${esc(act.session_id.slice(0, 12))}…</a></td>
+            <td style="white-space:nowrap">${refEntityLink(act.reference_type, act.reference_id, act.reference_id ? act.reference_id.slice(0, 14) + "…" : "")}</td>
+            <td style="min-width:200px">${esc(act.description || "—")}</td>
+            <td class="num" style="white-space:nowrap">${act.confidence_pct != null ? badge(`${act.confidence_pct}%`, act.confidence_pct >= 85 ? "ok" : "warn") : "—"}</td>
+            <td class="num" style="white-space:nowrap">${act.amount_paise ? money(act.amount_paise) : "—"}</td>
+          </tr>`).join("")
+          || `<tr><td colspan="7" class="muted" style="padding:16px">No actions recorded for this agent yet.</td></tr>`}</tbody>
+      </table></div>
+    </div>`;
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
 renderCalls = async function renderCallsWB(agentId = null) {
+  if (state._openingCall) return;
   const body = $("#calls-body");
   if (!body) return;
   body.innerHTML = skeleton("table", 6);
@@ -1179,6 +1379,7 @@ renderCalls = async function renderCallsWB(agentId = null) {
     api(`${CMS}/unhold/sessions?${q}`).catch(() => ({ items: [] })),
     api(`${CMS}/unhold/trends?days=14`).catch(() => null),
   ]);
+  if (state.selectedCallId) return;
   state.calls = data.items || [];
   const s = trends?.series || [];
   body.innerHTML = `
@@ -1195,14 +1396,24 @@ renderCalls = async function renderCallsWB(agentId = null) {
         <span class="grow"></span><span class="muted mono">${state.calls.length} sessions${agentId ? " · one agent" : ""}</span>
       </div>
       <div class="table-wrap" style="margin-top:8px"><table class="data">
-        <thead><tr><th>Started</th><th>Agent</th><th>Direction</th><th>Intent</th><th>Outcome</th><th>Sentiment</th><th class="num">Confidence</th><th class="num">Duration</th></tr></thead>
-        <tbody>${state.calls.map((c) => `<tr class="row-link ${c.escalated ? "row-risk" : ""}" tabindex="0" data-call-id="${esc(c.session_id)}">
-          <td class="muted">${shortDateTime(c.started_at)}</td><td>${esc(c.agent_name || c.agent_id)}</td><td>${esc(humanize(c.direction || "INBOUND"))}</td>
+        <thead><tr><th>Started</th><th>Agent</th><th>Direction</th><th>Intent</th><th>Outcome</th><th>Mood</th><th class="num">Agent CSAT</th><th class="num">Confidence</th><th>Human Eval</th><th class="num">Duration</th></tr></thead>
+        <tbody>${state.calls.map((c) => {
+          const mood = c.overall_mood || c.sentiment || "—";
+          const moodTone = ["POSITIVE", "CALM"].includes(mood) ? "ok" : (["FRUSTRATED", "DISTRESSED", "ANGRY"].includes(mood) ? "bad" : "plain");
+          const evBadge = c.human_eval_rating
+            ? badge(`★ ${c.human_eval_rating}/5 · ${humanize(c.human_eval_verdict || "PASS")}`, c.human_eval_verdict === "FAIL" ? "bad" : (c.human_eval_verdict === "NEEDS_COACHING" ? "warn" : "ok"))
+            : `<span class="muted">Pending</span>`;
+          return `<tr class="row-link ${c.escalated ? "row-risk" : ""}" tabindex="0" data-call-id="${esc(c.session_id)}">
+          <td style="white-space:nowrap"><a href="#" class="entity-link" data-call-session="${esc(c.session_id)}">${shortDateTime(c.started_at)}</a></td>
+          <td><a href="#" class="entity-link" data-open-agent="${esc(c.agent_id)}">${esc(c.agent_name || c.agent_id)}</a>${c.language && c.language !== "en" ? ` <span class="lang-badge">${esc(typeof languageLabel === "function" ? languageLabel(c.language) : c.language)}</span>` : ""}</td><td>${esc(humanize(c.direction || "INBOUND"))}</td>
           <td>${esc(humanize(c.intent || "—"))}</td><td>${badge(c.outcome || c.status, c.escalated ? "warn" : c.status === "ABANDONED" ? "bad" : "ok")}</td>
-          <td>${esc(humanize(c.sentiment || "—"))}${c.care_flag ? ` <span class="badge danger">${esc(humanize(c.care_flag))}</span>` : ""}</td>
+          <td>${mood === "—" ? "—" : badge(humanize(mood), moodTone)}${c.care_flag ? ` <span class="badge danger">${esc(humanize(c.care_flag))}</span>` : ""}</td>
+          <td class="num">${c.agent_csat_score != null ? `<strong>${c.agent_csat_score}/5</strong>` : "—"}</td>
           <td class="num">${c.confidence_pct == null ? "—" : `<span style="color:${c.confidence_pct < 60 ? "var(--amber)" : "inherit"}">${c.confidence_pct}%</span>`}</td>
-          <td class="num">${Math.floor(c.duration_seconds / 60)}m ${c.duration_seconds % 60}s</td></tr>`).join("")
-          || `<tr><td colspan="8">${emptyCta({ icon: "wave", title: "No sessions match", text: "Clear the filters to see every call." })}</td></tr>`}</tbody>
+          <td>${evBadge}</td>
+          <td class="num">${Math.floor(c.duration_seconds / 60)}m ${c.duration_seconds % 60}s</td></tr>`;
+        }).join("")
+          || `<tr><td colspan="10">${emptyCta({ icon: "wave", title: "No sessions match", text: "Clear the filters to see every call." })}</td></tr>`}</tbody>
       </table></div>
     </div>
     <div id="call-detail" style="margin-top:16px"></div>`;
@@ -1213,50 +1424,479 @@ document.addEventListener("click", (e) => {
   if (esc_) { state.callEscalated = !state.callEscalated; renderCalls(); return; }
   const dir = e.target.closest("[data-call-dir]");
   if (dir) { state.callDirection = dir.dataset.callDir; renderCalls(); return; }
+  const back = e.target.closest("[data-call-back]");
+  if (back) { state.selectedCallId = null; renderCalls(); return; }
+  const agDetail = e.target.closest("[data-agent-detail]");
+  if (agDetail) { showAgentDetail(agDetail.dataset.agentDetail); return; }
+  const agBack = e.target.closest("[data-agent-back]");
+  if (agBack) { renderAgents(); return; }
+  const openSr = e.target.closest("[data-open-sr]");
+  if (openSr) { e.preventDefault(); e.stopPropagation(); openRequest(openSr.dataset.openSr); return; }
+  const openAg = e.target.closest("[data-open-agent]");
+  if (openAg) { e.preventDefault(); e.stopPropagation(); openAgentByIdOrCode(openAg.dataset.openAgent); return; }
+  const openProg = e.target.closest("[data-open-program]");
+  if (openProg) { e.preventDefault(); e.stopPropagation(); if (typeof setView === "function") setView("programs"); return; }
+  const star = e.target.closest("[data-eval-star]");
+  if (star) {
+    const rating = Number(star.dataset.evalStar);
+    const form = star.closest("#call-eval-form");
+    if (form) {
+      form.dataset.selectedRating = String(rating);
+      form.querySelectorAll("[data-eval-star]").forEach((btn) => {
+        const v = Number(btn.dataset.evalStar);
+        btn.classList.toggle("is-active", v === rating);
+        btn.style.background = v <= rating ? "var(--brand)" : "var(--paper)";
+        btn.style.color = v <= rating ? "#fff" : "var(--ink)";
+        btn.style.borderColor = v <= rating ? "var(--brand)" : "var(--line)";
+      });
+      const vSel = form.querySelector("#eval-verdict");
+      if (vSel) vSel.value = rating >= 4 ? "PASS" : (rating === 3 ? "NEEDS_COACHING" : "FAIL");
+    }
+    return;
+  }
   const op = e.target.closest("[data-op-read]");
   if (op) {
     api(`${CMS}/operations/${op.dataset.opRead}`).then((o) => showModal(`Operation ${op.dataset.opRead}`, o)).catch((err) => toast(err.message, "error"));
   }
 });
 
+document.addEventListener("submit", async (e) => {
+  const form = e.target.closest("#call-eval-form");
+  if (!form) return;
+  e.preventDefault();
+  const sessionId = form.dataset.sessionId;
+  const rating = Number(form.dataset.selectedRating || 0);
+  if (!rating || rating < 1 || rating > 5) {
+    toast("Select a 1–5 star rating first.", "error");
+    return;
+  }
+  const verdict = form.querySelector("#eval-verdict")?.value || "";
+  const notes = form.querySelector("#eval-notes")?.value || "";
+  const btn = form.querySelector("button[type=submit]");
+  if (btn) { btn.disabled = true; btn.textContent = "Saving…"; }
+  try {
+    await api(`${CMS}/unhold/sessions/${encodeURIComponent(sessionId)}/evaluate`, {
+      method: "POST",
+      body: { rating, verdict, notes },
+    });
+    toast(`Evaluation saved (★ ${rating}/5 · ${humanize(verdict)}). Added to model learning evals.`, "ok");
+    await showCallDetail(sessionId);
+  } catch (err) {
+    toast(err.message || "Failed to save evaluation.", "error");
+    if (btn) { btn.disabled = false; btn.textContent = "Save Evaluation"; }
+  }
+});
+
 showCallDetail = async function showCallDetailWB(sessionId) {
-  const box = document.getElementById("call-detail");
-  if (!box) return;
-  box.innerHTML = skeleton("table", 6);
+  state.selectedCallId = sessionId;
+  const body = $("#calls-body");
+  if (!body) return;
+  body.innerHTML = skeleton("kpis") + skeleton("table", 6);
   const data = await api(`${CMS}/unhold/sessions/${sessionId}`);
   const s = data.session;
-  box.innerHTML = `<div class="card">
-    <div class="card-head"><div><h2>${esc(humanize(s.intent || "Call"))} · ${esc(data.agent?.name || "")}</h2>
-      <p class="hint">${esc(s.summary || "")}</p></div>
-      <div class="btn-row">${badge(s.outcome || s.status, s.escalated ? "warn" : "ok")}
-        ${s.confidence_pct != null ? badge(`Lowest confidence ${s.confidence_pct}%`, s.confidence_pct < 60 ? "warn" : "ok") : ""}
-        ${s.care_flag ? `<span class="badge danger">${esc(humanize(s.care_flag))}</span>` : ""}
-        ${s.account_id ? `<button class="btn btn-secondary btn-sm" data-open-acct="${esc(s.account_id)}">Open account</button>` : ""}</div></div>
-    <div class="two-col">
-      <div><h3 style="margin:0 0 8px">Transcript</h3>
-        ${(data.transcript || []).length ? `<div class="transcript">${data.transcript.map((t) => `<div class="bubble ${esc(t.speaker)}"><div class="who">${esc(t.speaker === "AGENT" ? data.agent?.name || "Agent" : data.customer?.name || "Customer")} · ${new Date(t.spoken_at).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</div>${esc(t.text)}</div>`).join("")}</div>`
-          : `<p class="hint">No transcript recorded.</p>`}</div>
-      <div><h3 style="margin:0 0 8px">What the agent did</h3>
-        <div class="timeline">${(data.actions || []).map((a) => `<div class="tl-item ${a.action_type === "ESCALATION" ? "warn" : a.operation_id ? "ok" : ""}">
-          <div class="tl-title">${esc(humanize(a.action_type))}${a.amount_paise ? ` · ${money(a.amount_paise)}` : ""}</div>
-          <div>${esc(a.description || "")}</div>
-          <div class="tl-meta">${shortDateTime(a.acted_at)} · ${a.operation_id ? `<a href="#" data-op-read="${esc(a.operation_id)}" class="mono">${esc(a.operation_id.slice(0, 14))}…</a>` : "no core operation"}</div></div>`).join("") || `<p class="hint">No actions.</p>`}</div></div>
-    </div></div>`;
-  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  const issues = data.issues || [];
+  const ic = data.issue_counts || { total: issues.length, queries: 0, requests: 0, complaints: 0 };
+  const actions = data.actions || [];
+  const transcript = data.transcript || [];
+  const mood = s.overall_mood || s.sentiment || "NEUTRAL";
+  const moodTone = ["POSITIVE", "CALM"].includes(mood) ? "ok" : (["FRUSTRATED", "DISTRESSED", "ANGRY"].includes(mood) ? "bad" : "plain");
+  const csat = s.agent_csat_score != null ? `${s.agent_csat_score} / 5` : "—";
+  const csatStars = s.agent_csat_score != null ? "★".repeat(s.agent_csat_score) + "☆".repeat(5 - s.agent_csat_score) : "";
+  const avgConf = actions.length
+    ? Math.round(actions.reduce((acc, a) => acc + (a.confidence_pct ?? 90), 0) / actions.length)
+    : (s.confidence_pct ?? null);
+  const catTone = (c) => (c === "COMPLAINT" ? "bad" : c === "REQUEST" ? "info" : "plain");
+  const stTone = (st) => (st === "RESOLVED" ? "ok" : st === "PENDING_APPROVAL" ? "warn" : "plain");
+  const curRating = s.human_eval_rating || 0;
+  const curVerdict = s.human_eval_verdict || (curRating >= 4 ? "PASS" : (curRating === 3 ? "NEEDS_COACHING" : "PASS"));
+  const starLabels = ["", "1 · Poor", "2 · Fair", "3 · Okay", "4 · Good", "5 · Excellent"];
+
+  body.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;gap:10px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button class="btn btn-secondary btn-sm" type="button" data-call-back="1">← Back to Sessions</button>
+        <span class="mono muted" style="font-size:12px">${esc(s.session_id)}</span>
+      </div>
+      <div class="btn-row">
+        ${badge(s.outcome || s.status, s.escalated ? "warn" : "ok")}
+        ${s.care_flag ? `<span class="badge bad">${esc(humanize(s.care_flag))}</span>` : ""}
+        ${s.language ? `<span class="lang-badge">${esc(typeof languageLabel === "function" ? languageLabel(s.language) : s.language)}</span>` : ""}
+        ${s.account_id ? `<button class="btn btn-secondary btn-sm" data-open-acct="${esc(s.account_id)}">Open Customer Account →</button>` : ""}
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head" style="margin-bottom:10px">
+        <div>
+          <h2>${esc(humanize(s.intent || "Live Voice Conversation"))} · <a href="#" class="entity-link" data-open-agent="${esc(s.agent_id)}">${esc(data.agent?.name || s.agent_id)}</a></h2>
+          <p class="hint">${esc(s.summary || "Full conversation audit, service requests raised, action confidence, mood, satisfaction, and human QA evaluation.")}</p>
+        </div>
+        <span class="muted mono" style="font-size:12px">${shortDateTime(s.started_at)} · ${Math.floor((s.duration_seconds || 0) / 60)}m ${(s.duration_seconds || 0) % 60}s · ${esc(s.direction || "INBOUND")} · ${esc(s.channel || "VOICE")}</span>
+      </div>
+      <div class="grid grid-4" style="gap:10px;margin-top:8px">
+        <div class="kv"><span class="k">Customer &amp; Account</span><span class="v">${s.account_id ? `<a href="#/support/${esc(s.account_id)}" class="entity-link" data-open-acct="${esc(s.account_id)}">${esc(data.customer?.name || s.account_id)}</a>` : esc(data.customer?.name || "—")}${data.customer?.mobile ? `<br><span class="muted mono" style="font-size:11px">${esc(data.customer.mobile)}</span>` : ""}</span></div>
+        <div class="kv"><span class="k">Overall Call Mood</span><span class="v">${badge(humanize(mood), moodTone)}</span></div>
+        <div class="kv"><span class="k">Agent CSAT Assessment</span><span class="v"><strong>${esc(csat)}</strong> <span style="color:var(--amber)">${csatStars}</span>${s.agent_csat_rationale ? `<br><span class="muted" style="font-size:11px">${esc(s.agent_csat_rationale)}</span>` : ""}</span></div>
+        <div class="kv"><span class="k">Action Confidence</span><span class="v">${avgConf != null ? badge(`${avgConf}% avg${s.confidence_pct != null ? ` · ${s.confidence_pct}% min` : ""}`, avgConf < 75 ? "warn" : "ok") : "—"}</span></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;padding:0;overflow:hidden">
+      <div class="card-head" style="padding:14px 16px 12px;margin:0;border-bottom:1px solid var(--line)">
+        <div>
+          <h3 style="margin:0">Service Requests Created (Queries, Support &amp; Complaints)</h3>
+          <p class="hint">Click any row to inspect the full Service Request details, account, and execution payload.</p>
+        </div>
+        <span class="mono muted" style="white-space:nowrap">${ic.total} total · ${ic.queries}Q · ${ic.requests}R · ${ic.complaints}C</span>
+      </div>
+      <div class="table-wrap"><table class="data">
+        <thead><tr>
+          <th style="white-space:nowrap">Service Request</th>
+          <th style="white-space:nowrap">Category</th>
+          <th style="white-space:nowrap">Specific Issue Type</th>
+          <th style="white-space:nowrap">Workflow</th>
+          <th style="white-space:nowrap">Status</th>
+          <th>Details</th>
+        </tr></thead>
+        <tbody>${issues.map((i) => `
+          <tr class="row-link" data-request="${esc(i.service_request_id)}">
+            <td class="mono strong" style="white-space:nowrap"><a href="#" class="entity-link" data-open-sr="${esc(i.service_request_id)}">${esc(i.alias || (i.number ? `SR-${i.number}` : i.service_request_id))}</a></td>
+            <td style="white-space:nowrap">${badge(humanize(i.category), catTone(i.category))}</td>
+            <td class="strong" style="white-space:nowrap">${esc(humanize(i.catalogue_code || ""))}</td>
+            <td class="mono" style="white-space:nowrap">${badge(i.workflow_type || "—", i.workflow_type === "STP" ? "ok" : "warn")}</td>
+            <td style="white-space:nowrap">${badge(humanize(i.status), stTone(i.status))}</td>
+            <td class="muted" style="min-width:180px">${esc((i.description || "").slice(0, 110) || "—")}</td>
+          </tr>`).join("")
+          || `<tr><td colspan="6" class="muted" style="padding:16px">No service requests were created during this conversation.</td></tr>`}</tbody>
+      </table></div>
+    </div>
+
+    <div class="two-col" style="margin-bottom:16px">
+      <div class="card">
+        <div class="card-head"><h3>Conversation Transcript</h3><span class="mono muted">${transcript.length} turns</span></div>
+        ${transcript.length ? `<div class="transcript" style="max-height:420px;overflow:auto">${transcript.map((t) => `
+          <div class="bubble ${esc(t.speaker)}">
+            <div class="who">#${t.sequence_no} · ${esc(t.speaker === "AGENT" ? (data.agent?.name || "Agent") : (t.speaker === "CUSTOMER" ? (data.customer?.name || "Customer") : "System"))} · ${new Date(t.spoken_at).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</div>
+            ${esc(t.text)}
+          </div>`).join("")}</div>`
+          : `<p class="hint">No transcript recorded for this session.</p>`}
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h3>Agent Actions &amp; Confidence</h3><span class="mono muted">${actions.length} actions</span></div>
+        <div class="timeline" style="max-height:420px;overflow:auto">${actions.map((a) => {
+          const conf = a.confidence_pct;
+          const confTone = conf == null ? "plain" : (conf >= 85 ? "ok" : (conf >= 65 ? "warn" : "bad"));
+          const specLabel = SPECIALIST_LABELS[a.specialist_agent_code] || (a.specialist_agent_code ? humanize(a.specialist_agent_code) : "Coordinator");
+          return `<div class="tl-item ${a.action_type === "ESCALATION" || a.action_type === "AUTH_FAILED" ? "warn" : a.operation_id ? "ok" : ""}">
+            <div class="tl-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span>${esc(humanize(a.action_type))}${a.amount_paise ? ` · ${money(a.amount_paise)}` : ""}</span>
+              <span style="display:flex;gap:6px;align-items:center">
+                <a href="#" class="entity-link" data-open-agent="${esc(a.specialist_agent_code || "adk.inbound")}" style="font-size:11.5px">${badge(specLabel, a.specialist_agent_code === "adk.inbound" ? "info" : "plain")}</a>
+                ${conf != null ? badge(`${conf}% confidence`, confTone) : ""}
+              </span>
+            </div>
+            <div>${esc(a.description || "")}</div>
+            <div class="tl-meta">${shortDateTime(a.acted_at)}${a.reference_id ? ` · ${refEntityLink(a.reference_type, a.reference_id)}` : ""}${a.operation_id ? ` · <a href="#" data-op-read="${esc(a.operation_id)}" class="entity-link mono">${esc(a.operation_id.slice(0, 14))}…</a>` : ""}</div>
+          </div>`;
+        }).join("") || `<p class="hint">No actions recorded in this call.</p>`}</div>
+      </div>
+    </div>
+
+    <div class="card" style="border:1.5px solid var(--brand)">
+      <div class="card-head">
+        <div>
+          <h3>Human Evaluator Rating &amp; Model Learning Eval</h3>
+          <p class="hint">Assign a QA rating and coaching notes for this conversation. Saved evaluations feed directly into the model eval dataset (<span class="mono">/api/cms/v1/unhold/evals/export</span>).</p>
+        </div>
+        ${s.human_eval_rating
+          ? badge(`Rated ★ ${s.human_eval_rating}/5 · ${humanize(s.human_eval_verdict || "PASS")}`, s.human_eval_verdict === "FAIL" ? "bad" : (s.human_eval_verdict === "NEEDS_COACHING" ? "warn" : "ok"))
+          : badge("Awaiting Human Eval", "warn")}
+      </div>
+      <form id="call-eval-form" data-session-id="${esc(s.session_id)}" data-selected-rating="${curRating}">
+        <div class="grid grid-2" style="gap:14px;margin-bottom:12px">
+          <div class="field">
+            <label>Conversation Rating (1 to 5 Stars)</label>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+              ${[1, 2, 3, 4, 5].map((n) => `
+                <button type="button" class="btn btn-sm ${curRating === n ? "is-active" : ""}" data-eval-star="${n}"
+                  style="background:${n <= curRating ? "var(--brand)" : "var(--paper)"};color:${n <= curRating ? "#fff" : "var(--ink)"};border:1px solid ${n <= curRating ? "var(--brand)" : "var(--line)"}">
+                  ★ ${starLabels[n]}
+                </button>`).join("")}
+            </div>
+          </div>
+          <div class="field">
+            <label for="eval-verdict">Evaluation Verdict</label>
+            <select id="eval-verdict">
+              <option value="PASS" ${curVerdict === "PASS" ? "selected" : ""}>Pass — Accurate &amp; Policy-Compliant</option>
+              <option value="NEEDS_COACHING" ${curVerdict === "NEEDS_COACHING" ? "selected" : ""}>Needs Coaching — Minor Tone / Accuracy Issue</option>
+              <option value="FAIL" ${curVerdict === "FAIL" ? "selected" : ""}>Fail — Policy / Verification / Number Error</option>
+            </select>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:12px">
+          <label for="eval-notes">Evaluator Notes &amp; Coaching Feedback (for Model Learning)</label>
+          <textarea id="eval-notes" rows="3" placeholder="What did the agent do well? What should be improved in future calls (e.g., accent, policy adherence, empathy, accuracy)?">${esc(s.human_eval_notes || "")}</textarea>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <span class="muted" style="font-size:12px">${s.human_evaluated_by ? `Last evaluated by <strong>${esc(s.human_evaluated_by)}</strong> on ${shortDateTime(s.human_evaluated_at)}` : "Not yet evaluated by a human reviewer."}</span>
+          <button class="btn" type="submit">Save Evaluation</button>
+        </div>
+      </form>
+    </div>`;
+  window.scrollTo({ top: 0, behavior: "smooth" });
 };
 
-const _renderFootprint = renderFootprint;
-renderFootprint = async function renderFootprintWB() {
-  await _renderFootprint();
-  const trends = await api(`${CMS}/unhold/trends?days=14`).catch(() => null);
-  if (!trends) return;
-  const s = trends.series || [];
-  $("#footprint-body")?.insertAdjacentHTML("afterbegin", `<div class="kpis">
-    <div class="kpi"><span class="l">Sessions · 14 days</span><span class="v">${s.reduce((a, x) => a + x.sessions, 0)}</span>${sparkline(s.map((x) => x.sessions))}</div>
-    <div class="kpi ok"><span class="l">Containment</span><span class="v">${(trends.containment_bp / 100).toFixed(1)}%</span>${sparkline(s.map((x) => x.contained))}</div>
-    <div class="kpi warn"><span class="l">Escalations</span><span class="v">${s.reduce((a, x) => a + x.escalated, 0)}</span>${sparkline(s.map((x) => x.escalated))}</div>
-    <div class="kpi"><span class="l">Actions</span><span class="v">${s.reduce((a, x) => a + x.actions, 0)}</span>${sparkline(s.map((x) => x.actions))}</div></div>`);
+/* Voice Footprint renders the central Live Voice Studio + Last 10 Sessions directly via app.js */
+
+/* ---------------- Agents -> Agent Policies (List + Create + Attach to Program) ---------------- */
+
+window.renderAgentPolicies = async function renderAgentPoliciesWB() {
+  const body = $("#agent-policies-body");
+  if (!body) return;
+  body.innerHTML = skeleton("kpis") + skeleton("table", 6);
+  const [polResp, progResp, catResp, detResp] = await Promise.all([
+    api(`${CMS}/policies?ui_only=true&policy_setup_type=NON_DETERMINISTIC`).catch(() => ({ items: [] })),
+    api(`${CMS}/programs`).catch(() => ({ items: [] })),
+    api(`${CMS}/catalogue`).catch(() => ({ items: [] })),
+    api(`${CMS}/policies?ui_only=true&policy_setup_type=DETERMINISTIC`).catch(() => ({ items: [] })),
+  ]);
+  const policies = polResp.items || [];
+  const programs = progResp.items || [];
+  const catalogue = catResp.items || [];
+  const detPolicies = (detResp.items || []).filter((p) => p.status === "ACTIVE");
+  state.agentPolicies = policies;
+  state.agentPolicyPrograms = programs;
+  state.agentPolicyCatalogue = catalogue;
+  state.agentPolicyDet = detPolicies;
+
+  const progById = Object.fromEntries(programs.map((p) => [p.program_id, p]));
+  const progFilter = state.apProgFilter || "";
+  const statusFilter = state.apStatusFilter || "";
+  const searchQ = (state.apSearch || "").trim().toLowerCase();
+
+  const filtered = policies.filter((p) => {
+    if (progFilter && p.program_id !== progFilter) return false;
+    if (statusFilter && p.status !== statusFilter) return false;
+    if (searchQ) {
+      const hay = [
+        p.policy_name, p.policy_code, p.policy_category, p.program_name,
+        p.rules?.catalogue_code, p.rules?.applies_to_category, p.rules?.agent_instructions,
+      ].join(" ").toLowerCase();
+      if (!searchQ.split(/\s+/).every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  });
+
+  const activeCount = policies.filter((p) => p.status === "ACTIVE").length;
+  const draftCount = policies.filter((p) => p.status === "DRAFT").length;
+  const coveredProgs = new Set(policies.map((p) => p.program_id).filter(Boolean)).size;
+  const showCreate = Boolean(state.apShowCreate);
+  const defaultProg = state.apCreateProg || programs[0]?.program_id || "";
+  const detForProg = detPolicies.filter((d) => !defaultProg || d.program_id === defaultProg);
+
+  body.innerHTML = `
+    <div class="kpis">
+      <div class="kpi"><span class="l">Agent Policies</span><span class="v">${policies.length}</span><span class="n">Support, waiver &amp; agentic rules</span></div>
+      <div class="kpi ok"><span class="l">Active Live</span><span class="v">${activeCount}</span><span class="n">Injected into live agent prompts</span></div>
+      <div class="kpi ${draftCount ? "warn" : ""}"><span class="l">Draft / Pending</span><span class="v">${draftCount}</span><span class="n">Ready for checker activation</span></div>
+      <div class="kpi"><span class="l">Programs Covered</span><span class="v">${coveredProgs} / ${programs.length}</span><span class="n">Attached across card programs</span></div>
+    </div>
+
+    ${showCreate ? `
+      <div class="card" style="margin-bottom:16px;border:1.5px solid var(--brand)">
+        <div class="card-head">
+          <div>
+            <h2>New Agent Policy &amp; Program Attachment</h2>
+            <p class="hint">Define agent instructions, upfront disclosures, or support guardrails and attach directly to a program.</p>
+          </div>
+          <button class="btn btn-quiet btn-sm" type="button" data-ap-toggle-create="0">Close</button>
+        </div>
+        <form id="ap-create-form" class="form-grid">
+          <div class="field">
+            <label for="ap-program">Attach to Program</label>
+            <select id="ap-program" name="program_id" required>
+              ${programs.map((pr) => `<option value="${esc(pr.program_id)}" ${pr.program_id === defaultProg ? "selected" : ""}>${esc(pr.program_name)} (${esc(pr.programme_code)})</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="ap-scope">Applies To Scope</label>
+            <select id="ap-scope" name="applies_to_category" required>
+              <option value="SUPPORT">Support (Service Requests)</option>
+              <option value="QUERIES">Queries (Direct API Fetch)</option>
+              <option value="COMPLAINTS">Complaints &amp; Disputes</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ap-cat-code">Specific Issue Type</label>
+            <select id="ap-cat-code" name="catalogue_code" required>
+              <option value="*">All Issue Types (*)</option>
+              ${catalogue.map((c) => `<option value="${esc(c.code)}">${esc(c.name)} (${esc(c.code)} · ${esc(c.category)})</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="ap-det-code">Tagged Deterministic Policy (Optional)</label>
+            <select id="ap-det-code" name="tagged_deterministic_policy_code">
+              <option value="">None (Standalone Agent Instruction)</option>
+              ${detForProg.map((d) => `<option value="${esc(d.policy_code)}">${esc(d.policy_name)} (${esc(d.policy_code)})</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="ap-name">Policy Name</label>
+            <input id="ap-name" name="policy_name" required placeholder="e.g. Card Replacement Upfront Fee Disclosure" />
+          </div>
+          <div class="field">
+            <label for="ap-code">Policy Code</label>
+            <input id="ap-code" name="policy_code" required placeholder="e.g. SUP_CARD_REPLACEMENT_FEE_DISC" />
+          </div>
+          <div class="field full">
+            <label for="ap-instr">Agent Instructions</label>
+            <textarea id="ap-instr" name="agent_instructions" rows="3" required placeholder="Exact instructions the voice/text agent must follow (e.g., disclose applicable replacement/conversion/foreclosure fee + GST upfront and obtain confirmation before proceeding)."></textarea>
+          </div>
+          <div class="field full" style="background:var(--paper);padding:10px 12px;border-radius:8px;border:1px solid var(--line)">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600">
+              <input type="checkbox" id="ap-nstp-followup" name="nstp_resolution_outbound_followup" value="1" />
+              Trigger outbound follow-up campaign call when an NSTP request is approved or rejected
+            </label>
+            <input id="ap-nstp-hint" name="nstp_followup_message_hint" style="margin-top:8px" placeholder="Optional follow-up call script hint (e.g., Inform customer warmly of their waiver/card decision and next steps)" />
+          </div>
+          <div class="full" style="display:flex;justify-content:flex-end;gap:8px">
+            <button class="btn btn-secondary btn-sm" type="button" data-ap-toggle-create="0">Cancel</button>
+            <button class="btn" type="submit">Create &amp; Attach Policy</button>
+          </div>
+        </form>
+      </div>` : ""}
+
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="toolbar" style="padding:12px 14px;border-bottom:1px solid var(--line);gap:8px;flex-wrap:wrap">
+        <input id="ap-search" class="grow" type="search" value="${esc(state.apSearch || "")}" placeholder="Search agent policy name, code, issue type, or instructions…" autocomplete="off" />
+        <select id="ap-filter-prog" aria-label="Filter by program">
+          <option value="">All Programs (${programs.length})</option>
+          ${programs.map((pr) => `<option value="${esc(pr.program_id)}" ${progFilter === pr.program_id ? "selected" : ""}>${esc(pr.program_name)}</option>`).join("")}
+        </select>
+        <select id="ap-filter-status" aria-label="Filter by status">
+          <option value="">All Statuses</option>
+          <option value="ACTIVE" ${statusFilter === "ACTIVE" ? "selected" : ""}>Active</option>
+          <option value="DRAFT" ${statusFilter === "DRAFT" ? "selected" : ""}>Draft</option>
+        </select>
+        <button class="btn btn-sm" type="button" data-ap-toggle-create="1">+ New Agent Policy</button>
+      </div>
+      <div class="table-wrap"><table class="data">
+        <thead><tr>
+          <th>Policy</th>
+          <th style="white-space:nowrap">Attached Program</th>
+          <th style="white-space:nowrap">Scope &amp; Issue Type</th>
+          <th>Agent Instructions</th>
+          <th style="white-space:nowrap">Status</th>
+          <th style="white-space:nowrap">Actions</th>
+        </tr></thead>
+        <tbody>${filtered.map((p) => {
+          const pr = progById[p.program_id];
+          const scope = p.rules?.applies_to_category || p.policy_category || "SUPPORT";
+          const code = p.rules?.catalogue_code || "*";
+          const instr = p.rules?.agent_instructions || p.description || "—";
+          return `<tr>
+            <td><div class="strong">${esc(p.policy_name || humanize(p.policy_code))}</div><div class="muted mono" style="font-size:11px">${esc(p.policy_code)} · v${p.version}</div></td>
+            <td style="white-space:nowrap"><a href="#/programs" class="entity-link" data-open-program="1">${esc(p.program_name || pr?.program_name || "—")}</a></td>
+            <td style="white-space:nowrap">${badge(humanize(scope), "info")}${p.rules?.nstp_resolution_outbound_followup ? ` ${badge("NSTP Follow-Up Call", "ok")}` : ""}<div class="muted mono" style="font-size:11px;margin-top:3px">${esc(code)}</div></td>
+            <td style="min-width:220px;font-size:12.5px">${esc(String(instr).slice(0, 140))}${String(instr).length > 140 ? "…" : ""}</td>
+            <td style="white-space:nowrap">${badge(p.status, p.status === "ACTIVE" ? "ok" : "warn")}</td>
+            <td style="white-space:nowrap">
+              <div class="btn-row">
+                ${p.status === "DRAFT" ? `<button class="btn btn-sm" type="button" data-ap-activate="${esc(p.policy_id)}">Activate</button>` : ""}
+                <button class="btn btn-secondary btn-sm" type="button" data-ap-attach="${esc(p.policy_id)}">Attach to Program</button>
+              </div>
+            </td>
+          </tr>`;
+        }).join("")
+          || `<tr><td colspan="6" class="muted" style="padding:16px">No agent policies configured yet. Click "+ New Agent Policy" to add one and attach it to a program.</td></tr>`}</tbody>
+      </table></div>
+    </div>`;
 };
+
+document.addEventListener("click", async (e) => {
+  const tog = e.target.closest("[data-ap-toggle-create]");
+  if (tog) {
+    state.apShowCreate = tog.dataset.apToggleCreate === "1";
+    renderAgentPolicies();
+    return;
+  }
+  const act = e.target.closest("[data-ap-activate]");
+  if (act) {
+    try {
+      await api(`${CMS}/policies/${encodeURIComponent(act.dataset.apActivate)}/activate`, { method: "POST" });
+      toast("Agent policy activated and live in agent prompts.", "ok");
+      renderAgentPolicies();
+    } catch (err) { toast(err.message || "Activation failed.", "error"); }
+    return;
+  }
+  const att = e.target.closest("[data-ap-attach]");
+  if (att) {
+    const src = (state.agentPolicies || []).find((p) => p.policy_id === att.dataset.apAttach);
+    if (!src) return;
+    const otherProgs = (state.agentPolicyPrograms || []).filter((pr) => pr.program_id !== src.program_id);
+    if (!otherProgs.length) { toast("No other programs available to attach.", "warn"); return; }
+    const targetProg = otherProgs[0];
+    try {
+      await api(`${CMS}/policies`, {
+        method: "POST",
+        body: {
+          program_id: targetProg.program_id,
+          policy_category: src.policy_category || "SUPPORT",
+          policy_code: src.policy_code,
+          policy_name: src.policy_name,
+          description: src.description || "",
+          rules: src.rules || {},
+        },
+      });
+      toast(`Attached copy of "${src.policy_name}" to ${targetProg.program_name} (Draft).`, "ok");
+      renderAgentPolicies();
+    } catch (err) { toast(err.message || "Attach failed.", "error"); }
+  }
+});
+
+document.addEventListener("input", (e) => {
+  if (e.target.id === "ap-search") { state.apSearch = e.target.value; renderAgentPolicies(); }
+});
+document.addEventListener("change", (e) => {
+  if (e.target.id === "ap-filter-prog") { state.apProgFilter = e.target.value; renderAgentPolicies(); }
+  if (e.target.id === "ap-filter-status") { state.apStatusFilter = e.target.value; renderAgentPolicies(); }
+  if (e.target.id === "ap-program") { state.apCreateProg = e.target.value; }
+});
+document.addEventListener("submit", async (e) => {
+  const form = e.target.closest("#ap-create-form");
+  if (!form) return;
+  e.preventDefault();
+  const fd = new FormData(form);
+  const rules = {
+    applies_to_category: String(fd.get("applies_to_category") || "SUPPORT"),
+    catalogue_code: String(fd.get("catalogue_code") || "*"),
+    agent_instructions: String(fd.get("agent_instructions") || "").trim(),
+    nstp_resolution_outbound_followup: Boolean(form.querySelector("#ap-nstp-followup")?.checked),
+  };
+  const hint = String(fd.get("nstp_followup_message_hint") || "").trim();
+  if (hint) rules.nstp_followup_message_hint = hint;
+  const detCode = String(fd.get("tagged_deterministic_policy_code") || "").trim();
+  if (detCode) rules.tagged_deterministic_policy_code = detCode;
+  try {
+    await api(`${CMS}/policies`, {
+      method: "POST",
+      body: {
+        program_id: String(fd.get("program_id") || ""),
+        policy_category: "SUPPORT",
+        policy_code: String(fd.get("policy_code") || "").trim().toUpperCase(),
+        policy_name: String(fd.get("policy_name") || "").trim(),
+        description: rules.agent_instructions.slice(0, 240),
+        rules,
+      },
+    });
+    state.apShowCreate = false;
+    toast("Agent policy created and attached to program (Draft — click Activate to push live).", "ok");
+    renderAgentPolicies();
+  } catch (err) {
+    toast(err.message || "Failed to create agent policy.", "error");
+  }
+});
 
 /* ---------------- Access control: matrix & change log ---------------- */
 
@@ -1564,15 +2204,15 @@ boot = async function bootWB() {
 boot();
 
 
-/* ---------------- Universal Unstop DLS Dropdown & >5 Type-Ahead Enhancer ---------------- */
-(function initUnstopDlsSelects() {
+/* ---------------- Universal Unhold DLS Dropdown & >5 Type-Ahead Enhancer ---------------- */
+(function initUnholdDlsSelects() {
   const MAX_SUGGESTED = 5;
 
   function closeAllDlsSelects(except = null) {
-    document.querySelectorAll(".unstop-select.is-open").forEach((wrap) => {
+    document.querySelectorAll(".unhold-select.is-open").forEach((wrap) => {
       if (wrap === except) return;
       wrap.classList.remove("is-open");
-      const menu = wrap.querySelector(".unstop-select-menu");
+      const menu = wrap.querySelector(".unhold-select-menu");
       if (menu) menu.hidden = true;
     });
   }
@@ -1583,26 +2223,26 @@ boot();
 
     const isCompact = !!sel.closest(".topbar, .toolbar, .operator");
     const wrap = document.createElement("div");
-    wrap.className = `unstop-select${isCompact ? " is-compact" : ""}`;
+    wrap.className = `unhold-select${isCompact ? " is-compact" : ""}`;
     sel.parentNode.insertBefore(wrap, sel);
     wrap.appendChild(sel);
 
     const trigger = document.createElement("button");
     trigger.type = "button";
-    trigger.className = "unstop-select-trigger";
+    trigger.className = "unhold-select-trigger";
     trigger.setAttribute("aria-haspopup", "listbox");
-    trigger.innerHTML = `<span class="unstop-select-label"></span>
-      <svg class="unstop-select-chev" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+    trigger.innerHTML = `<span class="unhold-select-label"></span>
+      <svg class="unhold-select-chev" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M5 8l5 5 5-5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>`;
     wrap.appendChild(trigger);
 
     const menu = document.createElement("div");
-    menu.className = "unstop-select-menu";
+    menu.className = "unhold-select-menu";
     menu.hidden = true;
     wrap.appendChild(menu);
 
-    const labelEl = trigger.querySelector(".unstop-select-label");
+    const labelEl = trigger.querySelector(".unhold-select-label");
     let activeIdx = -1;
 
     function syncLabel() {
@@ -1629,34 +2269,34 @@ boot();
       const truncated = searchable && !q && filtered.length > MAX_SUGGESTED;
       const shown = truncated ? filtered.slice(0, MAX_SUGGESTED) : filtered;
 
-      let searchInput = menu.querySelector(".unstop-select-search");
+      let searchInput = menu.querySelector(".unhold-select-search");
       if (searchable && !searchInput) {
-        menu.innerHTML = `<div class="unstop-select-search-wrap">
-            <input type="search" class="unstop-select-search" placeholder="Type to search…" autocomplete="off" />
+        menu.innerHTML = `<div class="unhold-select-search-wrap">
+            <input type="search" class="unhold-select-search" placeholder="Type to search…" autocomplete="off" />
           </div>
-          <div class="unstop-select-list" role="listbox"></div>
-          <div class="unstop-select-hint" hidden></div>`;
-        searchInput = menu.querySelector(".unstop-select-search");
+          <div class="unhold-select-list" role="listbox"></div>
+          <div class="unhold-select-hint" hidden></div>`;
+        searchInput = menu.querySelector(".unhold-select-search");
         searchInput.addEventListener("input", () => {
           activeIdx = 0;
           renderMenu(searchInput.value);
         });
         searchInput.addEventListener("keydown", handleKey);
-      } else if (!searchable && !menu.querySelector(".unstop-select-list")) {
-        menu.innerHTML = `<div class="unstop-select-list" role="listbox"></div>`;
+      } else if (!searchable && !menu.querySelector(".unhold-select-list")) {
+        menu.innerHTML = `<div class="unhold-select-list" role="listbox"></div>`;
       }
 
-      const listEl = menu.querySelector(".unstop-select-list");
+      const listEl = menu.querySelector(".unhold-select-list");
       listEl.innerHTML = shown.length
         ? shown.map((o, i) => `
-            <button type="button" class="unstop-select-opt${o.selected ? " is-selected" : ""}${i === activeIdx ? " is-active" : ""}"
+            <button type="button" class="unhold-select-opt${o.selected ? " is-selected" : ""}${i === activeIdx ? " is-active" : ""}"
               role="option" data-val="${esc(o.value)}" ${o.disabled ? "disabled" : ""}>
               <span>${esc(o.text)}</span>
               ${o.selected ? `<span aria-hidden="true">&#10003;</span>` : ""}
             </button>`).join("")
         : `<div class="hint" style="padding:10px;text-align:center">No matching options</div>`;
 
-      const hintEl = menu.querySelector(".unstop-select-hint");
+      const hintEl = menu.querySelector(".unhold-select-hint");
       if (hintEl) {
         if (truncated) {
           hintEl.textContent = `Showing top ${MAX_SUGGESTED} of ${opts.length} — type to search all options`;
@@ -1669,7 +2309,7 @@ boot();
         }
       }
 
-      listEl.querySelectorAll(".unstop-select-opt").forEach((btn) => {
+      listEl.querySelectorAll(".unhold-select-opt").forEach((btn) => {
         btn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           selectValue(btn.dataset.val);
@@ -1688,7 +2328,7 @@ boot();
     }
 
     function handleKey(ev) {
-      const items = Array.from(menu.querySelectorAll(".unstop-select-opt:not([disabled])"));
+      const items = Array.from(menu.querySelectorAll(".unhold-select-opt:not([disabled])"));
       if (ev.key === "Escape") {
         ev.preventDefault();
         closeAllDlsSelects();
@@ -1720,7 +2360,7 @@ boot();
         menu.hidden = false;
         wrap.classList.add("is-open");
         renderMenu("");
-        const si = menu.querySelector(".unstop-select-search");
+        const si = menu.querySelector(".unhold-select-search");
         if (si) { si.value = ""; setTimeout(() => si.focus(), 10); }
       } else {
         menu.hidden = true;
@@ -1738,7 +2378,7 @@ boot();
   window.upgradeDlsSelects = scan;
 
   document.addEventListener("click", (e) => {
-    if (!e.target.closest(".unstop-select")) closeAllDlsSelects();
+    if (!e.target.closest(".unhold-select")) closeAllDlsSelects();
   });
 
   let scanQueued = false;

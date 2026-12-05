@@ -20,7 +20,7 @@ def _int(name: str, default: int) -> int:
 
 @dataclass(frozen=True)
 class Settings:
-    app_name: str = "Unstop Credit Management System"
+    app_name: str = "Unhold Credit Management System"
     api_prefix: str = "/api/cms/v1"
     environment: str = os.getenv("CMS_ENV", "local")
     database_url: str = os.getenv("CMS_DATABASE_URL", f"sqlite:///{VAR_DIR / 'cms.db'}")

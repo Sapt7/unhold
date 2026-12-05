@@ -132,7 +132,9 @@ class QueryService:
         request = self.log(account, entry, result, asked_by=asked_by)
         return {"query_code": query_code, "query_name": entry.name,
                 "answered": True, "result": result,
-                "service_request_id": request.service_request_id}
+                "service_request_id": request.service_request_id,
+                "request_number": request.request_number,
+                "sr_alias": f"SR-{request.request_number}" if request.request_number else request.service_request_id}
 
     def log(self, account: Account, entry, result: dict, *, asked_by: str
             ) -> ServiceRequest:
@@ -277,14 +279,99 @@ class QueryService:
         return {"dpd": record.dpd, "bucket": record.bucket,
                 "overdue_paise": record.overdue_amount_paise}
 
+    def _describe_fee_rule(self, policy_code: str, rules: dict, gst_pct: float) -> str:
+        r = rules or {}
+        method = str(r.get("method") or r.get("calculation_method") or "").upper()
+        parts: list[str] = []
+        if method == "FLAT" or r.get("amount_paise") is not None or r.get("flat_amount_paise") is not None:
+            amt = r.get("amount_paise") if r.get("amount_paise") is not None else r.get("flat_amount_paise", 0)
+            parts.append(f"Flat INR {int(amt) / 100:,.2f}")
+        elif method == "PERCENTAGE" or r.get("rate_bp") is not None or r.get("percentage_bp") is not None:
+            bp = r.get("rate_bp") if r.get("rate_bp") is not None else r.get("percentage_bp", 0)
+            parts.append(f"{float(bp) / 100:.2f}% of transaction/balance")
+            if r.get("min_paise"):
+                parts.append(f"min INR {int(r['min_paise']) / 100:,.2f}")
+            if r.get("max_paise"):
+                parts.append(f"max INR {int(r['max_paise']) / 100:,.2f}")
+        elif method == "SLAB" or r.get("slabs"):
+            slabs = r.get("slabs") or []
+            slab_bits = []
+            for s in slabs[:5]:
+                lo = int(s.get("min_paise", 0)) / 100
+                hi = s.get("max_paise")
+                fee = int(s.get("amount_paise", s.get("fee_paise", 0))) / 100
+                rng = f"INR {lo:,.0f}–{int(hi) / 100:,.0f}" if hi is not None else f"above INR {lo:,.0f}"
+                slab_bits.append(f"{rng}: INR {fee:,.0f}")
+            parts.append("Slab-based (" + "; ".join(slab_bits) + ")" if slab_bits else "Slab-based")
+        elif r.get("monthly_rate_bp") or r.get("annual_rate_bp") or r.get("apr_bp"):
+            m_bp = r.get("monthly_rate_bp")
+            a_bp = r.get("annual_rate_bp") or r.get("apr_bp")
+            if m_bp:
+                parts.append(f"{float(m_bp) / 100:.2f}% per month")
+            if a_bp:
+                parts.append(f"{float(a_bp) / 100:.2f}% APR")
+        else:
+            parts.append("Configured program fee policy")
+
+        code_u = (policy_code or "").upper()
+        if "LATE" in code_u:
+            parts.append("levied when Minimum Amount Due (MAD) is not paid by the payment due date")
+        elif "FINANCIAL" in code_u or "INTEREST" in code_u:
+            parts.append("levied daily on unpaid/revolving balance when Total Amount Due is not paid in full by the due date")
+        elif "OVERLIMIT" in code_u:
+            parts.append("levied when account utilisation exceeds the sanctioned credit limit")
+        elif "CASH" in code_u:
+            parts.append("levied on cash withdrawal / cash advance transactions")
+        elif "REPLACEMENT" in code_u:
+            parts.append("levied when opting for a physical card replacement")
+        elif "FORECLOSURE" in code_u:
+            parts.append("levied on remaining principal when foreclosing an open EMI/loan early")
+        elif "PROCESSING" in code_u or "CONVERSION" in code_u:
+            parts.append("levied when converting spends into an EMI / loan")
+        elif "ANNUAL" in code_u or "JOINING" in code_u:
+            parts.append("levied as periodic membership charge per program terms")
+
+        if gst_pct:
+            parts.append(f"+ {gst_pct:.0f}% GST")
+        return ", ".join(parts)
+
     def _fee_explanation(self, account, params):
+        from cms.models import Policy, Program
+
+        prog = self.session.get(Program, account.program_id)
+        gst_pct = (prog.gst_bp / 100.0) if prog and prog.gst_bp is not None else 18.0
+        fee_policies = list(self.session.scalars(
+            select(Policy).where(
+                Policy.program_id == account.program_id,
+                Policy.policy_category == "FEE",
+                Policy.policy_status == "ACTIVE",
+            ).order_by(Policy.policy_code)))
+        pol_by_code = {p.policy_code: p for p in fee_policies}
+
         charges = self.fees.list(account.account_id)
-        return {"charges": [{"fee_charge_id": c.fee_charge_id, "type": c.fee_type,
-                             "amount_paise": c.fee_amount_paise,
-                             "gst_paise": c.gst_paise,
-                             "total_paise": c.total_amount_paise,
-                             "created_at": c.created_at.isoformat()}
-                            for c in charges]}
+        return {
+            "gst_pct": gst_pct,
+            "charges": [{
+                "fee_charge_id": c.fee_charge_id,
+                "type": c.fee_type,
+                "status": getattr(c, "charge_status", None),
+                "amount_paise": c.fee_amount_paise,
+                "gst_paise": c.gst_paise,
+                "total_paise": c.total_amount_paise,
+                "created_at": c.created_at.isoformat(),
+                "levy_basis": (
+                    self._describe_fee_rule(c.fee_type, pol_by_code[c.fee_type].rules or {}, gst_pct)
+                    if c.fee_type in pol_by_code
+                    else f"Configured {c.fee_type} charge (+ {gst_pct:.0f}% GST)"
+                ),
+            } for c in charges],
+            "program_fee_policies": [{
+                "policy_code": p.policy_code,
+                "policy_name": p.policy_name,
+                "levy_basis": self._describe_fee_rule(p.policy_code, p.rules or {}, gst_pct),
+                "rules": p.rules or {},
+            } for p in fee_policies],
+        }
 
     def _ticket_status(self, account, params):
         rows = list(self.session.scalars(

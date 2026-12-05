@@ -437,6 +437,13 @@ class ServiceRequestService:
         self.session.add(ServiceRequestNote(
             note_id=new("service_request"), service_request_id=request_id,
             note=f"{resolution}: {reason}", author=actor_user_id))
+        if request.workflow_type == "NSTP" and request.service_request_status in ("RESOLVED", "REJECTED"):
+            followup = maybe_queue_nstp_followup_campaign(self.session, request)
+            if followup:
+                payload = dict(request.response_payload or {})
+                payload["followup_campaign_task_id"] = followup.task_id
+                payload["followup_campaign_type"] = followup.campaign_type
+                request.response_payload = payload
         self.session.flush()
         return request
 
@@ -947,7 +954,7 @@ class ServiceRequestService:
             bal = LedgerService(self.session).balance(request.account_id)
             amt = int(params.get("amount_paise") or bal.total_outstanding_paise or 0)
             link_token = new("pay")[-10:].upper()
-            pay_url = f"https://pay.unstop.local/collect/{link_token}"
+            pay_url = f"https://pay.unhold.local/collect/{link_token}"
             now_utc = datetime.now(timezone.utc)
             comm = CommunicationLog(
                 communication_id=new("comm"),
@@ -1116,3 +1123,80 @@ class ServiceRequestService:
         if status:
             stmt = stmt.where(ServiceRequest.service_request_status == status)
         return list(self.session.scalars(stmt.order_by(ServiceRequest.created_at.desc())))
+
+
+def maybe_queue_nstp_followup_campaign(session: Session, request: ServiceRequest):
+    """If the program's active Agent/Support policy for this issue type enables
+    `nstp_resolution_outbound_followup`, queue an outbound follow-up campaign task
+    to inform the customer of the NSTP approval or rejection."""
+    if not request or request.workflow_type != "NSTP":
+        return None
+    if request.service_request_status not in ("RESOLVED", "REJECTED") or not request.account_id:
+        return None
+
+    from datetime import date
+    from cms.models import Account, OutboundCampaignTask, Policy
+
+    acc = session.get(Account, request.account_id)
+    if not acc:
+        return None
+
+    sr_code = (request.catalogue_code or request.service_request_type or "").upper()
+    support_policies = list(session.scalars(
+        select(Policy).where(
+            Policy.program_id == acc.program_id,
+            Policy.policy_category == "SUPPORT",
+            Policy.policy_status == "ACTIVE",
+        ).order_by(Policy.policy_version.desc())
+    ))
+
+    matched = None
+    for p in support_policies:
+        rules = p.rules or {}
+        if not rules.get("nstp_resolution_outbound_followup"):
+            continue
+        p_code = str(rules.get("catalogue_code") or "*").upper()
+        if p_code == sr_code:
+            matched = p
+            break
+        if p_code == "*" and matched is None:
+            matched = p
+
+    if not matched:
+        return None
+
+    existing = session.scalar(
+        select(OutboundCampaignTask).where(
+            OutboundCampaignTask.campaign_type == "NSTP_RESOLUTION_FOLLOWUP",
+            OutboundCampaignTask.reference_id == request.service_request_id,
+        )
+    )
+    if existing:
+        return existing
+
+    sr_alias = f"SR-{request.request_number}" if request.request_number else request.service_request_id
+    decision = "APPROVED" if request.service_request_status == "RESOLVED" else "REJECTED"
+    remarks = (request.resolution_reason or request.resolution or "").strip()
+    hint = str((matched.rules or {}).get("nstp_followup_message_hint") or "").strip()
+
+    task = OutboundCampaignTask(
+        task_id=new("campaign_task"),
+        program_id=acc.program_id,
+        account_id=acc.account_id,
+        customer_id=acc.customer_id,
+        campaign_type="NSTP_RESOLUTION_FOLLOWUP",
+        policy_code=matched.policy_code,
+        trigger_reason=(
+            f"NSTP {sr_code} ({sr_alias}) {decision}"
+            + (f": {remarks}" if remarks else "")
+        )[:240],
+        status="QUEUED",
+        service_request_id=request.service_request_id,
+        reference_type="SERVICE_REQUEST",
+        reference_id=request.service_request_id,
+        outcome_summary=hint[:400] if hint else None,
+        scheduled_for=date.today(),
+    )
+    session.add(task)
+    session.flush()
+    return task
