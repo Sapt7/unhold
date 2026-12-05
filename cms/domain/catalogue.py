@@ -190,6 +190,9 @@ _REQUESTS = (
     CatalogueEntry("PAYMENT_LINK", "Payment Link (Collection link sent to customer's registered email address)",
                    "REQUEST", "STP", "COLLECTIONS", 1, params=("amount_paise", "reason"),
                    description="Generate and send a collection payment link to the customer's registered email address."),
+    CatalogueEntry("REWARDS_ADJUSTMENT", "Rewards Adjustment",
+                   "REQUEST", "NSTP", "CARD_OPS", 24, params=("points", "reason"),
+                   description="Credit requisite reward points into the customer's rewards liability balance."),
 )
 
 # Specific Support issue types that MUST refer to a parent Deterministic Policy (FEE / LOAN)
@@ -229,6 +232,7 @@ UI_SUPPORT_ISSUE_CODES: tuple[str, ...] = (
     "CARD_UPGRADE",
     "ACCOUNT_CLOSURE",
     "BILLING_CYCLE_CHANGE",
+    "REWARDS_ADJUSTMENT",
 )
 
 _COMPLAINTS = (

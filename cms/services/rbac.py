@@ -188,6 +188,16 @@ MODULES: list[dict[str, Any]] = [
         ],
     },
     {
+        "key": "offers", "dashboard": "work", "label": "Offers",
+        "description": "Pre-approved limit increase, EMI and personal loan offers and their calls",
+        "features": [
+            {"key": "view_offers", "label": "View Offers"},
+            {"key": "generate_offers", "label": "Generate Offers"},
+            {"key": "run_offer_campaign", "label": "Start Offer Calls"},
+            {"key": "decide_offers", "label": "Accept or Decline for a Customer"},
+        ],
+    },
+    {
         "key": "agents", "dashboard": "monitor", "label": "Voice Agents",
         "description": "Voice agents, outbound campaigns and the ADK console",
         "features": [{"key": "view_agents", "label": "View Agents"}],
@@ -259,12 +269,13 @@ def _preset(enabled_modules: set[str], disabled_features: dict[str, set[str]] | 
 DEFAULT_ROLES: list[tuple[str, str, str, dict[str, Any]]] = [
     ("ADMIN", "Platform Admin", "Full access across every module and feature", _all_perms(True)),
     ("AGENT", "Support Agent", "Account 360 support, temporary blocks, and service requests",
-     _preset({"home", "support", "blocks", "requests", "disputes", "comms"},
+     _preset({"home", "support", "blocks", "requests", "disputes", "comms", "offers"},
              {"blocks": {"apply_perm_block"}, "disputes": {"manage_disputes"},
-              "requests": {"escalate_request"}, "support": {"limit_decrease"}})),
+              "requests": {"escalate_request"}, "support": {"limit_decrease"},
+              "offers": {"generate_offers", "run_offer_campaign"}})),
     ("APPROVER", "Operations Approver", "Client-wide NSTP approvals, chargebacks, and direct postings",
      _preset({"home", "support", "operations", "blocks", "batch", "simulator", "requests",
-              "disputes", "audit", "comms", "policies", "programs"},
+              "disputes", "audit", "comms", "policies", "programs", "offers"},
              {"blocks": {"apply_perm_block"}, "policies": {"create_policy"}})),
     ("RISK_LEAD", "Risk & Fraud Lead", "Permanent blocks, fraud controls, and chargeback governance",
      _preset({"home", "support", "operations", "blocks", "requests", "disputes", "audit",
@@ -312,6 +323,15 @@ class RbacService:
         }
         changed = False
         for code, name, desc, perms in DEFAULT_ROLES:
+            role = roles_by_code.get(code)
+            if role is not None:
+                # A module added after the role was stored starts with its preset.
+                stored = dict(role.permissions or {})
+                missing = {k: v for k, v in perms.items() if k not in stored}
+                if missing:
+                    role.permissions = {**stored, **deepcopy(missing)}
+                    changed = True
+                continue
             if code not in roles_by_code:
                 r = AccessRole(role_id=new("access_role"), role_code=code,
                                role_name=name, description=desc,

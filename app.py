@@ -22,10 +22,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from cms.api import (r_accounts, r_admin, r_billing, r_blockcodes, r_config,
+from cms.api import (r_accounts, r_admin, r_billing, r_blockcodes, r_care, r_config,
                      r_customers, r_catalogue, r_delinquency, r_disputes, r_fees,
-                     r_jobs, r_actions, r_ledger, r_loans, r_operations, r_search, r_simulator,
-                     r_unhold, r_workbench)
+                     r_jobs, r_actions, r_ledger, r_loans, r_offers, r_operations, r_search,
+                     r_simulator, r_telephony, r_unhold, r_workbench)
 from cms.core.config import BASE_DIR, settings
 from cms.core.db import init_db
 from cms.core.errors import ApiError
@@ -55,6 +55,7 @@ TAGS_METADATA = [
     {"name": "Queries", "description": "Answer and log every customer question."},
     {"name": "Service Requests", "description": "Catalogue-driven requests and complaints."},
     {"name": "Disputes", "description": "Chargebacks, provisional credits and hold resolution."},
+    {"name": "Offers", "description": "Pre-approved offers generated under OFFER policies, and their calls."},
     {"name": "Batch - End of Day", "description": "EOD and SOD job runs, sequences and day types."},
     {"name": "Operations", "description": "Idempotent operation read-back."},
     {"name": "CRM - Service Requests", "description": "Support workspace and request queue."},
@@ -204,10 +205,10 @@ def health():
             "environment": settings.environment, "currency": settings.default_currency}
 
 
-for module in (r_customers, r_accounts, r_admin, r_ledger, r_billing, r_fees, r_loans,
+for module in (r_customers, r_accounts, r_care, r_admin, r_ledger, r_billing, r_fees, r_loans,
                r_blockcodes, r_delinquency, r_config, r_jobs, r_disputes,
-               r_actions, r_catalogue, r_search, r_simulator, r_unhold,
-               r_workbench, r_operations):
+               r_actions, r_catalogue, r_search, r_simulator, r_telephony, r_unhold,
+               r_workbench, r_offers, r_operations):
     app.include_router(module.router, prefix=settings.api_prefix)
 
 app.include_router(crm_router, prefix="/api")

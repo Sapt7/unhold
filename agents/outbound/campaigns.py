@@ -16,6 +16,7 @@ from agents.tools import (
     submit_dispute_form,
     check_permissible_policy,
     escalate_to_human_agent,
+    flag_customer_vulnerability,
     get_account_overview,
     log_service_request,
     record_promise_to_pay,
@@ -40,6 +41,7 @@ def build_pre_due_reminder_agent(*, model: str | None = None) -> LlmAgent:
             get_account_overview,
             answer_customer_query,
             record_promise_to_pay,
+            flag_customer_vulnerability,
             escalate_to_human_agent,
         ],
     )
@@ -70,6 +72,7 @@ def build_collections_ots_agent(*, model: str | None = None) -> LlmAgent:
             check_permissible_policy,
             log_service_request,
             record_promise_to_pay,
+            flag_customer_vulnerability,
             escalate_to_human_agent,
         ],
     )

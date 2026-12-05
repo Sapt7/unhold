@@ -154,6 +154,42 @@ reason code, description, whether the card is with the customer, and merchant
 contact. Staff can do either step by hand from the Voice Agents queue or the
 dispute page.
 
+**Card blocks skip policy; loans need it** — card block and unblock requests
+(temporary, permanent and fraud) never look up a policy, so they go through in
+real time. Loan conversion and foreclosure, by quote or request, are refused
+unless an active `SR_PERMISSIBLE_LOAN_CONVERSION` / `SR_PERMISSIBLE_LOAN_FORECLOSURE`
+policy allows them.
+
+**E-mail change needs an OTP** — `POST /accounts/{id}/otp/email-change` texts a
+6-digit code to the registered mobile (10-minute expiry, 5 tries, 3 sends per 15
+minutes). The code is stored as a keyed hash, never in the communications log; the
+response carries `dev_code` only in local and test environments. The CONTACT_UPDATE
+or EMAIL_ADDRESS_CHANGE request is accepted only with a verified challenge for that
+exact address. Mobile number change has no OTP flow yet.
+
+**Fraud alert and card activation calls** — `CAMPAIGN_FRAUD_ALERT` screens every
+approved authorisation: above a minimum amount and either a multiple of the
+customer's 90-day average, a share of the limit, or a high-risk MCC. A match queues
+a call; "not me" blocks the card for good and opens a fraud complaint.
+`CAMPAIGN_CARD_ACTIVATION` queues a call for cards issued 3–60 days ago and still
+not active.
+
+**Offers** (Work → Offers, `offers` RBAC module) — credit limit increase, EMI
+conversion of a recent purchase, and a personal loan on the existing relationship.
+Each type needs its OFFER policy (`OFFER_CREDIT_LIMIT_INCREASE`,
+`OFFER_EMI_CONVERSION`, `OFFER_PERSONAL_LOAN`) for sizing and eligibility; without
+one, generation is refused. Generated offers can be sent to an outbound
+`OFFER_INTIMATION` campaign. Accepting books the limit increase, the EMI conversion
+or the loan; offers expire on their `valid_until` date.
+
+**Care signals and agent confidence** — bereavement, vulnerability, hardship,
+third-party pressure and self-harm signals are raised by staff (Account 360 → Flag
+care need) or by the voice agents, which also detect them in what the customer
+says. While a signal is open, reminder, collections, offer and activation calls are
+held. Each agent turn is scored for confidence; two low turns in a row
+(below `CMS_AGENT_MIN_CONFIDENCE`, default 60) or a care signal hands the call to
+a person.
+
 **Statement e-mails** — the only communications log. Each statement e-mail is
 logged with its delivery status and can be resent.
 
@@ -166,7 +202,7 @@ collapsible rail. Modules a role cannot use are hidden from the rail; opening on
 directly shows a permission screen. The Home page lists what needs attention for
 the current operator.
 
-The scripts load in order `app.js` → `workbench.js` → `enhance.js`. The later
+The scripts load in order `app.js` → `workbench.js` → `enhance.js` → `offers.js`. The later
 two override functions from `app.js` by assignment, and `enhance.js` calls
 `boot()`. Forms prefixed `x-` are handled in `workbench.js` / `enhance.js`.
 

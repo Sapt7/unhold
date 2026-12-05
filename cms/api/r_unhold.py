@@ -149,7 +149,48 @@ def _session(s: VoiceSession) -> dict:
             "ended_at": s.ended_at.isoformat() if s.ended_at else None,
             "duration_seconds": s.duration_seconds, "status": s.session_status,
             "intent": s.intent, "outcome": s.outcome, "sentiment": s.sentiment,
-            "summary": s.summary, "escalated": s.escalated}
+            "summary": s.summary, "escalated": s.escalated,
+            "confidence_pct": s.confidence_pct, "care_flag": s.care_flag}
+
+
+def _session_issues(db_session: Session, actions: list[VoiceAction]) -> list[dict]:
+    """Resolve every Query, Service Request, and Complaint created during a conversation."""
+    from cms.models import ServiceRequest
+
+    sr_ids: list[str] = []
+    seen: set[str] = set()
+    for a in actions:
+        if a.reference_type in ("SERVICE_REQUEST", "QUERY", "COMPLAINT") and a.reference_id:
+            if a.reference_id not in seen:
+                seen.add(a.reference_id)
+                sr_ids.append(a.reference_id)
+    if not sr_ids:
+        return []
+    sr_map = {
+        sr.service_request_id: sr
+        for sr in db_session.scalars(
+            select(ServiceRequest).where(ServiceRequest.service_request_id.in_(sr_ids))
+        )
+    }
+    out = []
+    for sr_id in sr_ids:
+        sr = sr_map.get(sr_id)
+        if not sr:
+            continue
+        out.append({
+            "service_request_id": sr.service_request_id,
+            "number": getattr(sr, "sr_number", None),
+            "category": sr.service_request_category,  # QUERY | REQUEST | COMPLAINT
+            "catalogue_code": sr.catalogue_code,
+            "workflow_type": sr.workflow_type,
+            "status": sr.service_request_status,
+            "assigned_team_id": sr.assigned_team_id,
+            "description": sr.description,
+            "parameters": sr.parameters,
+            "response_payload": sr.response_payload,
+            "created_at": sr.created_at.isoformat() if sr.created_at else None,
+        })
+    return out
 
 
 @router.get("/sessions/{session_id}", summary="A call and everything the agent did")
@@ -164,12 +205,20 @@ def session_detail(session_id: str, db_session: Session = Depends(db)):
     actions = list(db_session.scalars(
         select(VoiceAction).where(VoiceAction.session_id == session_id)
         .order_by(VoiceAction.acted_at)))
+    issues = _session_issues(db_session, actions)
+    issue_counts = {
+        "total": len(issues),
+        "queries": sum(1 for i in issues if i["category"] == "QUERY"),
+        "requests": sum(1 for i in issues if i["category"] == "REQUEST"),
+        "complaints": sum(1 for i in issues if i["category"] == "COMPLAINT"),
+    }
     return {"session": _session(s),
             "agent": {"voice_agent_id": agent.voice_agent_id, "name": agent.agent_name,
                       "persona": agent.persona} if agent else None,
             "customer": {"customer_id": customer.customer_id,
                          "name": customer.customer_full_name,
-                         "cif": customer.customer_cif} if customer else None,
+                         "cif": customer.customer_cif,
+                         "mobile": customer.customer_mobile_number} if customer else None,
             "actions": [{"voice_action_id": a.voice_action_id,
                          "action_type": a.action_type,
                          "reference_type": a.reference_type,
@@ -177,7 +226,10 @@ def session_detail(session_id: str, db_session: Session = Depends(db)):
                          "description": a.description,
                          "amount_paise": a.amount_paise,
                          "operation_id": _operation_for(db_session, a),
+                         "confidence_pct": a.confidence_pct,
                          "acted_at": a.acted_at.isoformat()} for a in actions],
+            "issues": issues,
+            "issue_counts": issue_counts,
             "transcript": [{"turn_id": t.turn_id, "sequence_no": t.sequence_no,
                             "speaker": t.speaker, "text": t.text,
                             "voice_action_id": t.voice_action_id,
@@ -185,6 +237,28 @@ def session_detail(session_id: str, db_session: Session = Depends(db)):
                            for t in db_session.scalars(
                                select(VoiceTurn).where(VoiceTurn.session_id == session_id)
                                .order_by(VoiceTurn.sequence_no))]}
+
+
+@router.get("/sessions/{session_id}/issues", summary="All Query, Service Request, and Complaint issues created in a session")
+def session_issues(session_id: str, db_session: Session = Depends(db)):
+    s = db_session.get(VoiceSession, session_id)
+    if not s:
+        from cms.core.errors import NotFound
+
+        raise NotFound("session not found", details={"session_id": session_id})
+    actions = list(db_session.scalars(
+        select(VoiceAction).where(VoiceAction.session_id == session_id)
+        .order_by(VoiceAction.acted_at)))
+    issues = _session_issues(db_session, actions)
+    return {
+        "session_id": session_id,
+        "account_id": s.account_id,
+        "count": len(issues),
+        "queries": [i for i in issues if i["category"] == "QUERY"],
+        "requests": [i for i in issues if i["category"] == "REQUEST"],
+        "complaints": [i for i in issues if i["category"] == "COMPLAINT"],
+        "items": issues,
+    }
 
 
 def _operation_for(session: Session, action: VoiceAction) -> str | None:
@@ -318,13 +392,20 @@ def voice_create_service_request(payload: VoiceServiceRequestCreate,
             elif sr_code == "ONE_TIME_SETTLEMENT":
                 params.setdefault("waiver_amount_paise", int(payload.requested_amount_paise))
 
-        evaluation = ServiceRequestPolicyService(session).evaluate(
-            payload.account_id,
-            sr_code,
-            fee_policy_code=payload.fee_policy_code or params.get("fee_policy_code"),
-            fee_charge_id=payload.fee_charge_id or params.get("fee_charge_id"),
-            requested_amount_paise=payload.requested_amount_paise,
-        )
+        from cms.services.sr_policy import POLICY_FREE_CODES
+
+        if sr_code in POLICY_FREE_CODES:
+            # Card protection is real-time: no policy lookup, the catalogue workflow applies.
+            evaluation = {"permitted": True, "policy": None, "decision": "CATALOGUE",
+                          "approval_team": None, "matched_slab": None, "workflow_type": None}
+        else:
+            evaluation = ServiceRequestPolicyService(session).evaluate(
+                payload.account_id,
+                sr_code,
+                fee_policy_code=payload.fee_policy_code or params.get("fee_policy_code"),
+                fee_charge_id=payload.fee_charge_id or params.get("fee_charge_id"),
+                requested_amount_paise=payload.requested_amount_paise,
+            )
         if not evaluation["permitted"]:
             raise PolicyDenied(
                 evaluation["summary"],
@@ -520,7 +601,8 @@ async def call_outbound_task(
     if task.status not in ("QUEUED", "IN_PROGRESS", "NO_ANSWER"):
         raise Conflict("This call is already closed", code="TASK_CLOSED",
                        details={"status": task.status})
-    if task.campaign_type in ("SURPLUS_REFUND", "DISPUTE_FORM") and not payload.customer_response:
+    if task.campaign_type in ("SURPLUS_REFUND", "DISPUTE_FORM", "FRAUD_ALERT",
+                              "CARD_ACTIVATION", "OFFER_INTIMATION") and not payload.customer_response:
         # These calls capture what the customer says; never invent it.
         raise ValidationFailed("Enter what the customer said on the call",
                                code="RESPONSE_REQUIRED")

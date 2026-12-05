@@ -89,9 +89,16 @@ def test_stp_requests_limit_card_contact_upi_and_noc(session, account):
     assert r_addr.service_request_status == "RESOLVED"
     assert r_addr.response_payload["executed"] == "ADDRESS_CHANGE"
 
+    from cms.services.otp import OtpService
+
+    otp = OtpService(session)
+    sent = otp.issue_email_change(acc_id, "updated@sunrise.example")
+    assert otp.verify_email_change(acc_id, sent["challenge_id"], sent["dev_code"],
+                                   "updated@sunrise.example")["verified"]
     r_contact = sr.create(
         account_id=acc_id, catalogue_code="CONTACT_UPDATE",
-        parameters={"mobile": "9876543210", "email": "updated@sunrise.example"},
+        parameters={"mobile": "9876543210", "email": "updated@sunrise.example",
+                    "otp_challenge_id": sent["challenge_id"]},
     )
     assert r_contact.service_request_status == "RESOLVED"
     cust = session.get(Customer, acc.customer_id)

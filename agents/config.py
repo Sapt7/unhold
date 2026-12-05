@@ -12,7 +12,7 @@ load_dotenv(BASE_DIR / ".env")
 ADK_APP_NAME = "unstop_voice_agents"
 ADK_TEXT_MODEL = os.getenv("ADK_TEXT_MODEL", "gemini-3.5-flash-lite")
 ADK_LIVE_MODEL = os.getenv(
-    "ADK_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-09-2025"
+    "ADK_LIVE_MODEL", "gemini-2.5-flash-native-audio-latest"
 )
 
 

@@ -565,6 +565,43 @@ def _sr_permissible_policies(programme_code: str) -> list[tuple[str, str, str, d
                  "it elsewhere, update the e-mail first."),
          }),
     ])
+    if programme_code != "PAYTM_CL":  # the credit line cannot lend
+        policies.extend([
+            ("SR_PERMISSIBLE_LOAN_CONVERSION", "Permissible Policy: EMI Conversion",
+             "Who may convert purchases to EMI and how often.", {
+                 "service_request_code": "LOAN_CONVERSION",
+                 "attached_fee_policy_code": None,
+                 "is_numeric": False,
+                 "gating_criteria": {
+                     "disallow_current_delinquency": True,
+                     "disallow_restrictive_block_code": True,
+                     "allowed_block_codes": ["ACCOUNT_VIP"],
+                     "max_requests_count": 5,
+                     "request_window_days": 30,
+                 },
+                 "default_action": "AUTO_RESOLVE",
+                 "default_approval_team": None,
+                 "agent_instructions": (
+                     "Quote the tenure, monthly instalment, interest rate and processing fee "
+                     "before converting, and get a clear yes from the customer."),
+             }),
+            ("SR_PERMISSIBLE_LOAN_FORECLOSURE", "Permissible Policy: Loan Foreclosure",
+             "When an EMI or loan can be closed early.", {
+                 "service_request_code": "LOAN_FORECLOSURE",
+                 "attached_fee_policy_code": None,
+                 "is_numeric": False,
+                 "gating_criteria": {
+                     "disallow_open_duplicate": True,
+                     "disallow_restrictive_block_code": True,
+                     "allowed_block_codes": ["ACCOUNT_VIP"],
+                 },
+                 "default_action": "AUTO_RESOLVE",
+                 "default_approval_team": None,
+                 "agent_instructions": (
+                     "Quote the outstanding principal, any foreclosure charge and the total "
+                     "payable today before closing the loan."),
+             }),
+        ])
     for _, _, _, rules in policies:
         if rules.get("service_request_code") == "ONE_TIME_SETTLEMENT":
             rules["gating_criteria"]["disallow_open_duplicate"] = True
@@ -573,6 +610,117 @@ def _sr_permissible_policies(programme_code: str) -> list[tuple[str, str, str, d
                 "amount and the payment date (15 days from approval) and explain that the account "
                 "is closed and reported as settled once paid.")
     return policies
+
+
+def _outreach_and_offer_policies(program, cc, cl, pl) -> list[tuple[str, str, str, dict]]:
+    """Fraud-alert, card-activation and offer policies. Card programs only; the
+    credit line gets the limit increase offer but cannot lend."""
+    if program is pl:
+        return []
+    out: list[tuple[str, str, str, dict]] = [
+        ("CAMPAIGN_FRAUD_ALERT", "Outbound Campaign: Unusual Spend Alert",
+         "Calls the customer to confirm a purchase that is out of character for them.", {
+             "campaign_type": "FRAUD_ALERT",
+             "min_amount_paise": 2500000 if program is cc else 1000000,
+             "multiple_of_average": 5,
+             "lookback_days": 90,
+             "min_history_txns": 3,
+             "flag_without_history": False,
+             "pct_of_limit": 60,
+             "high_risk_mccs": ["7995", "6051"],
+             "scan_window_hours": 24,
+             "calling_window_ist": {"start": "08:00", "end": "22:00"},
+             "agent_code": "outbound.fraud",
+             "agent_instructions": (
+                 "Say you are calling about a recent transaction and read out the merchant, "
+                 "amount and date. Never ask for a PIN, CVV, OTP or password. If the customer "
+                 "made it, thank them and close. If they did not, block the card for good and "
+                 "log the fraud report, and tell them a replacement card can be requested."),
+         }),
+        ("CAMPAIGN_CARD_ACTIVATION", "Outbound Campaign: Card Activation",
+         "Calls customers whose card was issued but has not been activated.", {
+             "campaign_type": "CARD_ACTIVATION",
+             "min_days_since_issue": 3,
+             "max_days_since_issue": 60,
+             "max_attempts": 3,
+             "calling_window_ist": {"start": "10:00", "end": "19:00"},
+             "agent_code": "outbound.activation",
+             "agent_instructions": (
+                 "Check the customer has received the card ending in the digits on file. "
+                 "If they have it and want to use it, activate it. If it has not arrived, "
+                 "say so in the summary and do not activate it."),
+         }),
+        ("CAMPAIGN_OFFER_INTIMATION", "Outbound Campaign: Offer Calls",
+         "Tells customers about an offer generated for them.", {
+             "campaign_type": "OFFER_INTIMATION",
+             "max_attempts": 2,
+             "calling_window_ist": {"start": "10:00", "end": "19:00"},
+             "agent_code": "outbound.offers",
+             "agent_instructions": (
+                 "Explain the offer in one or two sentences with its amount and how long it "
+                 "is open. Book it only on a clear yes. Do not push if the customer hesitates."),
+         }),
+        ("OFFER_CREDIT_LIMIT_INCREASE", "Offer Policy: Credit Limit Increase",
+         "Who gets a pre-approved limit increase and how large it is.", {
+             "offer_type": "CREDIT_LIMIT_INCREASE",
+             "gating_criteria": {
+                 "disallow_current_delinquency": True,
+                 "max_historic_dpd": 0,
+                 "min_account_age_days": 90 if program is cc else 60,
+                 "disallow_restrictive_block_code": True,
+                 "allowed_block_codes": ["ACCOUNT_VIP"],
+             },
+             "increase_pct": 25,
+             "min_increase_paise": 500000,
+             "max_increase_paise": 20000000 if program is cc else 5000000,
+             "round_to_paise": 100000,
+             "validity_days": 30,
+             "agent_instructions": "Quote the new limit and that it takes effect immediately.",
+         }),
+    ]
+    if program is cc:
+        out += [
+            ("OFFER_EMI_CONVERSION", "Offer Policy: EMI Conversion",
+             "Large recent purchases offered as monthly instalments.", {
+                 "offer_type": "EMI_CONVERSION",
+                 "gating_criteria": {
+                     "disallow_current_delinquency": True,
+                     "disallow_restrictive_block_code": True,
+                     "allowed_block_codes": ["ACCOUNT_VIP"],
+                 },
+                 "min_txn_amount_paise": 500000,
+                 "max_txn_age_days": 30,
+                 "tenure_months": [3, 6, 9, 12],
+                 "default_tenure_months": 6,
+                 "validity_days": 14,
+                 "agent_instructions": (
+                     "Offer the tenures in the offer, quote the rate, and book the one the "
+                     "customer picks."),
+             }),
+            ("OFFER_PERSONAL_LOAN", "Offer Policy: Personal Loan",
+             "Pre-approved personal loan for card customers in good standing.", {
+                 "offer_type": "PERSONAL_LOAN",
+                 "gating_criteria": {
+                     "disallow_current_delinquency": True,
+                     "max_historic_dpd": 0,
+                     "min_account_age_days": 180,
+                     "max_utilisation_pct": 70,
+                     "disallow_restrictive_block_code": True,
+                     "allowed_block_codes": ["ACCOUNT_VIP"],
+                 },
+                 "target_program_code": "PL_STD",
+                 "amount_pct_of_limit": 100,
+                 "min_amount_paise": 5000000,
+                 "max_amount_paise": 50000000,
+                 "round_to_paise": 1000000,
+                 "tenure_months": 24,
+                 "validity_days": 30,
+                 "agent_instructions": (
+                     "Quote the amount, tenure, rate and monthly instalment. The money is paid "
+                     "out to the customer's loan account the same day."),
+             }),
+        ]
+    return out
 
 BLOCK_CODES = [
     ("CARD_TEMP_BLOCK", "Card temporarily blocked on customer request", "CARD",
@@ -843,6 +991,13 @@ def seed_catalog(session) -> dict:
                     "the card. Read the completed form back before submitting it."),
             },
             effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
+        for code, name, desc, rules in _outreach_and_offer_policies(program, cc, cl, pl):
+            session.add(Policy(
+                policy_id=new("policy"), program_id=program.program_id,
+                policy_category="OFFER" if code.startswith("OFFER_") else "CAMPAIGN",
+                policy_code=code, policy_name=name, policy_version=1,
+                policy_status="ACTIVE", description=desc, rules=rules,
+                effective_from=date(2024, 1, 1), created_by="seed", approved_by="seed"))
         session.add(Policy(
             policy_id=new("policy"), program_id=program.program_id,
             policy_category="SUPPORT", policy_code="SUPPORT_BASE_QUERY",
@@ -1372,6 +1527,15 @@ def seed_scenarios(session, catalog) -> dict:
     session.flush()
     from cms.services.campaigns import CampaignService
     CampaignService(session).run_surplus_refund_campaign(as_of=date.today())
+    # Rohan's replacement card went out five days ago and is still not activated.
+    from cms.services.cards import CardService
+    from cms.services.outreach import OutreachService
+    pending_card = CardService(session).issue(account_c, network="RUPAY")
+    pending_card.card_status = "ISSUED"
+    pending_card.card_activation_date = None
+    pending_card.created_at = datetime.now(timezone.utc) - timedelta(days=5)
+    session.flush()
+    OutreachService(session).run_card_activation(as_of=date.today())
     _seed_unhold(session, [account_a, account_b, account_c],
                  [aarav_cc, aarav_cl, ishita_cc, rohan_cc])
 
@@ -1381,7 +1545,7 @@ def seed_scenarios(session, catalog) -> dict:
         "customer_a_cl": aarav_cl.customer_id, "account_a_cl": account_a_cl,
         "customer_b": ishita_cc.customer_id, "account_b": account_b,
         "customer_c": rohan_cc.customer_id, "account_c": account_c,
-        "loan_c": loan.loan_id,
+        "loan_c": loan.loan_id, "card_unactivated": pending_card.card_id,
         "fee_lpc": lpc.fee_charge_id, "fee_joining": joining.fee_charge_id,
         "fee_annual": annual.fee_charge_id,
     }

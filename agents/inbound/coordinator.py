@@ -20,6 +20,9 @@ from agents.tools import (
     list_waivable_transactions,
     log_complaint_or_dispute,
     log_service_request,
+    flag_customer_vulnerability,
+    send_email_change_otp,
+    verify_email_change_otp,
 )
 
 
@@ -79,11 +82,15 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "   - LOAN_CONVERSION: {\"entry_ids\": [...], \"tenure_months\": N}\n"
             "   - LOAN_CANCELLATION: {\"loan_id\": \"...\", \"reason\": \"...\"}\n"
             "   - SURPLUS_WITHDRAWAL: {\"beneficiary_id\": \"...\", \"amount_paise\": N, \"reason\": \"...\"}\n"
-            "   - EMAIL_ADDRESS_CHANGE: {\"email\": \"...\"}\n"
+            "   - EMAIL_ADDRESS_CHANGE: {\"email\": \"...\", \"otp_challenge_id\": \"...\"}. "
+            "First call `send_email_change_otp` with the new address, ask the customer to read "
+            "back the code sent to their registered mobile, and call `verify_email_change_otp`. "
+            "Log the request only after the code is verified. Never read a code out yourself.\n"
             "   - TEMPORARY_ADDRESS_CHANGE / PERMANENT_ADDRESS_CHANGE: {\"line1\", \"city\", \"state\", \"pincode\"}\n"
             "   - PAYMENT_LINK: {\"amount_paise\": N}\n"
             "   - BILLING_CYCLE_CHANGE: {\"preferred_cycle_day\": 1-28}\n"
             "   - STATEMENT_RETRIGGER: {\"bill_id\": \"...\"}\n"
+            "   - REWARDS_ADJUSTMENT: {\"points\": N, \"reason\": \"...\"}\n"
             "3. WAIVER REQUESTS (FEE_WAIVER and INTEREST_WAIVER): All waiver requests MUST be "
             "logged strictly against their exact parent transaction ID only (`fee_charge_id` for "
             "fees/charges, or `entry_id` for EMI interest). ALWAYS call `list_waivable_transactions` "
@@ -105,6 +112,8 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             list_waivable_transactions,
             check_permissible_policy,
             log_service_request,
+            send_email_change_otp,
+            verify_email_change_otp,
             get_account_overview,
             escalate_to_human_agent,
         ],
@@ -155,8 +164,13 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "  * `dispute_complaint_specialist` for any dispute, fraud, or complaint.\n"
             "- Use `escalate_to_human_agent` if the customer explicitly asks for a human supervisor "
             "or if an issue cannot be resolved under policy.\n"
+            "- If the customer mentions a death in the family, serious illness, hardship, someone "
+            "pressuring them, or sounds distressed, call `flag_customer_vulnerability`, respond "
+            "with empathy, do not sell or collect, and offer a human specialist.\n"
+            "- A tool may answer LOW_CONFIDENCE: ask the customer to confirm in their own words "
+            "before trying again. CUSTOMER_NEEDS_CARE: do not retry; offer a specialist.\n"
             "- Keep responses concise, accurate, and polite. All currency is INR."
         ),
-        tools=[get_account_overview, escalate_to_human_agent],
+        tools=[get_account_overview, flag_customer_vulnerability, escalate_to_human_agent],
         sub_agents=[query_specialist, request_specialist, dispute_specialist],
     )

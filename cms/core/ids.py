@@ -74,6 +74,10 @@ PREFIXES = {
     "communication": "comm",
     "voice_turn": "vtrn",
     "reward": "rwd",
+    "otp": "otp",
+    "signal": "sig",
+    "offer": "ofr",
+    "offer_batch": "ofb",
 }
 
 
