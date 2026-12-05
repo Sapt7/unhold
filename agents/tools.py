@@ -36,6 +36,25 @@ CURRENT_ACCOUNT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+#: Set for one turn by the runtime: LOW_CONFIDENCE or CUSTOMER_NEEDS_CARE.
+CURRENT_TURN_GUARD: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "CURRENT_TURN_GUARD", default=None
+)
+
+
+def _guard(*, protective: bool = False) -> dict[str, Any] | None:
+    """Refuse a changing tool while the turn is unsure or the caller needs care.
+
+    Protective actions (card block, fraud report, complaints) are never refused.
+    """
+    from agents.guardrails import guard_message
+
+    guard = CURRENT_TURN_GUARD.get()
+    if not guard or protective:
+        return None
+    return guard_message(guard)
+
+
 def _other_account(account_id: str | None) -> dict[str, Any] | None:
     current = CURRENT_ACCOUNT_ID.get()
     if current and account_id != current:
@@ -59,6 +78,8 @@ POLICY_GOVERNED_SR_CODES = {
     "SUPPLEMENTARY_CARD",
     "ADDON_CARD",
     "ONE_TIME_SETTLEMENT",
+    "LOAN_CONVERSION",
+    "LOAN_FORECLOSURE",
 }
 SENSITIVE_SR_CODES = {
     "ADDRESS_CHANGE",
@@ -130,6 +151,21 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
             }
             for ln in loans_raw
         ]
+        bills_raw = view.get("bills") or []
+        bills = [
+            b if isinstance(b, dict) else {
+                "bill_id": getattr(b, "bill_id", None),
+                "bill_number": getattr(b, "bill_number", None),
+                "statement_date": b.statement_date.isoformat() if getattr(b, "statement_date", None) else None,
+                "payment_due_date": b.payment_due_date.isoformat() if getattr(b, "payment_due_date", None) else None,
+                "total_amount_due_paise": getattr(b, "total_amount_due_paise", 0),
+                "minimum_amount_due_paise": getattr(b, "minimum_amount_due_paise", 0),
+                "amount_paid_paise": getattr(b, "amount_paid_paise", 0),
+                "bill_status": getattr(b, "bill_status", None),
+                "is_current": getattr(b, "is_current", False),
+            }
+            for b in bills_raw[:5]
+        ]
         return {
             "ok": True,
             "account_id": account_id,
@@ -137,6 +173,8 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
             "lifecycle": lifecycle,
             "balance": bal,
             "limits": view.get("limits") if isinstance(view.get("limits"), dict) else {},
+            "latest_bill": bills[0] if bills else None,
+            "recent_bills": bills,
             "delinquency": delinq,
             "cards": cards,
             "loans": loans,
@@ -237,6 +275,11 @@ def log_service_request(
     if denied:
         return denied
     sr_code = service_request_code.upper()
+    from cms.services.sr_policy import POLICY_FREE_CODES as _protective_codes
+
+    blocked = _guard(protective=sr_code in _protective_codes)
+    if blocked:
+        return blocked
     params, err = _parse_json_params(parameters_json)
     if err:
         return err
@@ -324,14 +367,16 @@ def log_service_request(
         override_wf = None
         override_team = None
         evaluation = None
-        evaluation = DEFAULT_GATEWAY.evaluate_sr_policy(
+        from cms.services.sr_policy import POLICY_FREE_CODES
+
+        evaluation = None if sr_code in POLICY_FREE_CODES else DEFAULT_GATEWAY.evaluate_sr_policy(
             account_id,
             sr_code,
             fee_policy_code=fee_policy_code.upper() if fee_policy_code else None,
             fee_charge_id=params.get("fee_charge_id"),
             requested_amount_paise=requested_amount_paise if requested_amount_paise > 0 else None,
         )
-        if (evaluation.get("reason_code") == "POLICY_NOT_CONFIGURED"
+        if (evaluation is not None and evaluation.get("reason_code") == "POLICY_NOT_CONFIGURED"
                 and sr_code not in POLICY_GOVERNED_SR_CODES):
             evaluation = None  # no policy for this type: the catalogue workflow applies
         if evaluation is not None:
@@ -432,7 +477,7 @@ def record_promise_to_pay(
     summary: str,
 ) -> dict[str, Any]:
     """Record a customer's Promise-to-Pay (PTP) date & amount on an outbound campaign task."""
-    denied = _other_task(task_id)
+    denied = _other_task(task_id) or _guard()
     if denied:
         return denied
     try:
@@ -484,7 +529,7 @@ def capture_beneficiary_bank_details(
     Validates the account number (9-18 digits) and IFSC (e.g. HDFC0001234), stores a
     masked beneficiary and logs a SURPLUS_WITHDRAWAL request for team approval.
     """
-    denied = _other_task(task_id)
+    denied = _other_task(task_id) or _guard()
     if denied:
         return denied
     try:
@@ -540,3 +585,143 @@ def submit_dispute_form(
         return {"ok": True, **res}
     except (ApiError, ValueError) as exc:
         return {"ok": False, "error": getattr(exc, "code", "INVALID"), "message": str(exc)}
+
+
+def send_email_change_otp(account_id: str, new_email: str) -> dict[str, Any]:
+    """Text a 6-digit code to the customer's registered mobile to confirm a new e-mail.
+
+    Call this before logging EMAIL_ADDRESS_CHANGE. Ask the customer to read the
+    code back, then call verify_email_change_otp.
+    """
+    denied = _other_account(account_id) or _guard()
+    if denied:
+        return denied
+    try:
+        res = DEFAULT_GATEWAY.issue_email_otp(account_id, new_email, CURRENT_AGENT_CODE.get())
+    except ApiError as exc:
+        return {"ok": False, "error": exc.code, "message": exc.message}
+    dev_code = res.pop("dev_code", None)  # never shown to the model
+    DEFAULT_GATEWAY.record_voice_action(
+        CURRENT_VOICE_SESSION_ID.get(), action_type="VERIFICATION",
+        reference_type="OTP_CHALLENGE", reference_id=res["challenge_id"],
+        description=(f"E-mail change code sent to {res['sent_to']}"
+                     + (f" (test code {dev_code})" if dev_code else "")))
+    return {"ok": True, **res,
+            "next_step": "Ask the customer for the code, then call verify_email_change_otp."}
+
+
+def verify_email_change_otp(account_id: str, challenge_id: str, code: str,
+                            new_email: str) -> dict[str, Any]:
+    """Check the code the customer read back. On success, log EMAIL_ADDRESS_CHANGE
+    with parameters_json {"email": new_email, "otp_challenge_id": challenge_id}."""
+    denied = _other_account(account_id)
+    if denied:
+        return denied
+    try:
+        res = DEFAULT_GATEWAY.verify_email_otp(account_id, challenge_id, code, new_email)
+    except ApiError as exc:
+        return {"ok": False, "error": exc.code, "message": exc.message}
+    if not res.get("verified"):
+        return {"ok": False, "error": res["code"], "message": res["message"],
+                "attempts_left": res["attempts_left"]}
+    return {"ok": True, "verified": True, "challenge_id": challenge_id}
+
+
+def _task_tool(task_id: str, action, describe, *, protective: bool = False) -> dict[str, Any]:
+    denied = _other_task(task_id) or _guard(protective=protective)
+    if denied:
+        return denied
+    try:
+        res = action()
+    except ApiError as exc:
+        return {"ok": False, "error": exc.code, "message": exc.message}
+    action_type, ref_type, ref_id, text, amount = describe(res)
+    DEFAULT_GATEWAY.record_voice_action(
+        CURRENT_VOICE_SESSION_ID.get(), action_type=action_type, reference_type=ref_type,
+        reference_id=ref_id, description=text, amount_paise=amount)
+    return {"ok": True, **res}
+
+
+def confirm_transaction_genuine(task_id: str) -> dict[str, Any]:
+    """The customer recognises the transaction on a fraud-alert call. Closes the alert."""
+    return _task_tool(
+        task_id,
+        lambda: DEFAULT_GATEWAY.outreach("genuine", task_id, actor=CURRENT_AGENT_CODE.get(),
+                                         voice_session_id=CURRENT_VOICE_SESSION_ID.get()),
+        lambda r: ("FRAUD_ALERT", "OUTBOUND_TASK", task_id,
+                   "Customer confirmed the flagged transaction", 0))
+
+
+def report_transaction_fraud(task_id: str, note: str = "") -> dict[str, Any]:
+    """The customer did NOT make the transaction. Blocks the card permanently and
+    opens a fraud complaint. Allowed even when the customer needs extra care."""
+    return _task_tool(
+        task_id,
+        lambda: DEFAULT_GATEWAY.outreach("fraud", task_id, actor=CURRENT_AGENT_CODE.get(),
+                                         voice_session_id=CURRENT_VOICE_SESSION_ID.get(),
+                                         note=note),
+        lambda r: ("COMPLAINT", "SERVICE_REQUEST", r.get("complaint_id"),
+                   "Fraud reported" + ("; card blocked" if r.get("card_block_request_id")
+                                       else ""), 0),
+        protective=True)
+
+
+def activate_card_on_call(task_id: str) -> dict[str, Any]:
+    """Activate the card named in a card-activation call, once the customer confirms
+    they have it."""
+    return _task_tool(
+        task_id,
+        lambda: DEFAULT_GATEWAY.outreach("activate", task_id, actor=CURRENT_AGENT_CODE.get(),
+                                         voice_session_id=CURRENT_VOICE_SESSION_ID.get()),
+        lambda r: ("SERVICE_REQUEST", "SERVICE_REQUEST", r.get("service_request_id"),
+                   f"Card ending {r.get('last_four')} activated", 0))
+
+
+def accept_offer(task_id: str, tenure_months: int = 0) -> dict[str, Any]:
+    """Book the offer on this call after a clear yes. For EMI offers pass the tenure
+    the customer picked (one of the offered options)."""
+    return _task_tool(
+        task_id,
+        lambda: DEFAULT_GATEWAY.offer_decision(
+            task_id, accept=True, actor=CURRENT_AGENT_CODE.get(),
+            voice_session_id=CURRENT_VOICE_SESSION_ID.get(),
+            tenure_months=tenure_months or None),
+        lambda r: ("OFFER", "OFFER", r.get("offer_id"), f"Offer accepted: {r.get('headline')}",
+                   0))
+
+
+def decline_offer(task_id: str, reason: str = "") -> dict[str, Any]:
+    """Record that the customer does not want the offer on this call."""
+    return _task_tool(
+        task_id,
+        lambda: DEFAULT_GATEWAY.offer_decision(
+            task_id, accept=False, actor=CURRENT_AGENT_CODE.get(),
+            voice_session_id=CURRENT_VOICE_SESSION_ID.get(), reason=reason),
+        lambda r: ("OFFER", "OFFER", r.get("offer_id"), f"Offer declined: {r.get('headline')}",
+                   0),
+        protective=True)
+
+
+def flag_customer_vulnerability(account_id: str, signal_type: str, evidence: str,
+                                severity: str = "MEDIUM") -> dict[str, Any]:
+    """Flag that the customer needs extra care, in your own judgement.
+
+    signal_type is one of BEREAVEMENT, VULNERABILITY, SELF_HARM, HARDSHIP,
+    THIRD_PARTY_PRESSURE; evidence is what the customer said. Afterwards do not
+    sell or collect; offer to pass the call to a specialist.
+    """
+    denied = _other_account(account_id)
+    if denied:
+        return denied
+    try:
+        res = DEFAULT_GATEWAY.raise_signal(
+            account_id, signal_type.upper(), severity=severity.upper(), evidence=evidence,
+            actor=CURRENT_AGENT_CODE.get(), voice_session_id=CURRENT_VOICE_SESSION_ID.get())
+    except ApiError as exc:
+        return {"ok": False, "error": exc.code, "message": exc.message}
+    CURRENT_TURN_GUARD.set("CUSTOMER_NEEDS_CARE")
+    DEFAULT_GATEWAY.record_voice_action(
+        CURRENT_VOICE_SESSION_ID.get(), action_type="CARE_SIGNAL",
+        reference_type="CUSTOMER_SIGNAL", reference_id=res["signal_id"],
+        description=f"{res['label']} flagged: {evidence}"[:240])
+    return {"ok": True, **res}

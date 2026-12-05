@@ -3177,7 +3177,7 @@ function policyProgramSearchCard(selectedProg, policyCount) {
   const setupFilter = state.policyFilterSetup || "";
   const catFilter = state.policyFilterCategory || "";
   const categories = [
-    "FEE", "LOAN", "BILL", "BILLING_CYCLE", "REPAYMENT", "DELINQUENCY",
+    "FEE", "LOAN", "BILL", "BILLING_CYCLE", "REWARDS", "REPAYMENT", "DELINQUENCY",
     "SUPPORT", "WAIVER", "FORECLOSURE", "CANCELLATION",
   ];
   return `
@@ -3330,7 +3330,7 @@ async function renderPolicies() {
       api(`${CMS}/policies?ui_only=true`).catch(() => ({ items: [] })),
     ]);
     state.allPoliciesCatalog = allPolData.items || [];
-    const allowedDetCats = ["FEE", "LOAN", "BILL", "BILLING_CYCLE"];
+    const allowedDetCats = ["FEE", "LOAN", "BILL", "BILLING_CYCLE", "REWARDS"];
     const detInstances = (detData.items || []).filter((dp) => allowedDetCats.includes(dp.policy_category));
     const todayIso = new Date().toISOString().slice(0, 10);
     const draftRules = draft?.rules || {};
@@ -3368,6 +3368,7 @@ async function renderPolicies() {
       ["CARD_UPGRADE", "Upgrade"],
       ["ACCOUNT_CLOSURE", "Close Account"],
       ["BILLING_CYCLE_CHANGE", "Billing Cycle Change"],
+      ["REWARDS_ADJUSTMENT", "Rewards Adjustment"],
     ];
     const filteredCatalogue = catalogueItems.filter((e) => (e.category || "").toUpperCase() === catFilterKey);
 
@@ -3486,6 +3487,34 @@ async function renderPolicies() {
         <div class="field"><label>Minimum Amount Due (% of TAD)</label><input name="mad_pct" type="number" step="0.01" min="0.01" max="100" required value="${((md.percentage_bp ?? 500) / 100).toFixed(2)}" /></div>
         <div class="field"><label>Minimum Due Floor (INR)</label><input name="mad_floor_inr" type="number" step="1" min="0" required value="${((md.floor_paise ?? 20000) / 100).toFixed(0)}" /></div>
         <div class="field"><label>Max MAD Cap (% of TAD)</label><input name="mad_max_pct" type="number" step="0.01" min="1" max="100" required value="${((md.max_percentage_of_tad_bp ?? 10000) / 100).toFixed(2)}" /></div>`;
+    } else if (detCat === "REWARDS") {
+      const rewMethod = state.policyCreateRewardsMethod || draftRules.earn_method || "PERCENTAGE";
+      const eligVal = Array.isArray(draftRules.eligible_transaction_types)
+        ? draftRules.eligible_transaction_types.join(", ")
+        : "POS, ECOM, CONTACTLESS, UPI";
+      detParamFieldsHtml = `
+        <div class="field"><label>Rewards Calculation Method</label>
+          <select id="policy-create-rewards-method" name="earn_method" required>
+            <option value="PERCENTAGE" ${rewMethod === "PERCENTAGE" ? "selected" : ""}>Percentage of Authorised Transaction</option>
+            <option value="FLAT" ${rewMethod === "FLAT" ? "selected" : ""}>Flat Points per Authorised Transaction</option>
+          </select></div>
+        <div class="field"><label>Eligible Authorised Transaction Types (comma-separated or *)</label>
+          <input name="eligible_transaction_types" required value="${esc(eligVal)}" placeholder="POS, ECOM, CONTACTLESS, UPI" /></div>
+        ${rewMethod === "PERCENTAGE" ? `
+          <div class="field"><label>Reward Rate (% of Transaction Value)</label>
+            <input name="rewards_percentage_pct" type="number" step="0.01" min="0.01" max="100" required value="${((draftRules.percentage_bp ?? 200) / 100).toFixed(2)}" /></div>
+          <div class="field"><label>Cap Points per Txn (Optional)</label>
+            <input name="rewards_cap_points" type="number" min="1" value="${draftRules.cap_points ?? ""}" placeholder="No cap" /></div>
+        ` : `
+          <div class="field"><label>Flat Points per Transaction</label>
+            <input name="rewards_flat_points" type="number" min="1" required value="${draftRules.flat_points ?? 100}" /></div>
+          <div class="field"><label>Min Transaction Amount (INR)</label>
+            <input name="rewards_min_txn_inr" type="number" step="1" min="0" value="${((draftRules.min_txn_amount_paise ?? 10000) / 100).toFixed(0)}" /></div>
+        `}
+        <div class="field"><label>Point Liability Value (Paise per Point)</label>
+          <input name="redemption_paise_per_point" type="number" min="1" required value="${draftRules.redemption_paise_per_point ?? 25}" /></div>
+        <div class="field"><label>Min Redemption Points</label>
+          <input name="min_redemption_points" type="number" min="0" required value="${draftRules.min_redemption_points ?? 500}" /></div>`;
     } else {
       detParamFieldsHtml = `
         <div class="field"><label>Statement Cycle Day of Month (1–28)</label><input name="cycle_day" type="number" min="1" max="28" required value="${firstCycleDay}" /></div>
@@ -3561,6 +3590,7 @@ async function renderPolicies() {
                 <option value="LOAN" ${detCat === "LOAN" ? "selected" : ""}>Loan</option>
                 <option value="BILL" ${detCat === "BILL" ? "selected" : ""}>Bill</option>
                 <option value="BILLING_CYCLE" ${detCat === "BILLING_CYCLE" ? "selected" : ""}>Billing Cycle</option>
+                <option value="REWARDS" ${detCat === "REWARDS" ? "selected" : ""}>Rewards (Liability Ledger)</option>
               </select></div>
             <div class="field"><label>Policy Code</label><input name="policy_code" required value="${esc(draftPolicyCode)}" /></div>
             <div class="field"><label>Policy Name</label><input name="policy_name" required value="${esc(draftPolicyName)}" /></div>
@@ -3716,6 +3746,9 @@ async function renderAgents() {
           <option value="COLLECTIONS_OTS">Outbound: Delinquency Collections &amp; OTS</option>
           <option value="SURPLUS_REFUND">Outbound: Surplus refund bank details</option>
           <option value="DISPUTE_FORM">Outbound: Dispute form</option>
+          <option value="FRAUD_ALERT">Outbound: Unusual spend alert</option>
+          <option value="CARD_ACTIVATION">Outbound: Card activation</option>
+          <option value="OFFER_INTIMATION">Outbound: Offer call</option>
         </select>
       </div>
       <div class="field full"><label>Customer Message</label>
@@ -3736,12 +3769,12 @@ async function renderAgents() {
       </div>
       <button class="btn btn-sm" type="button" data-run-outbound-campaigns="1">Queue calls</button>
     </div>
-    <div class="tabs" role="tablist" style="margin-bottom:8px">${[["", "All"], ["SURPLUS_REFUND", "Surplus refund"], ["DISPUTE_FORM", "Dispute form"], ["COLLECTIONS_OTS", "Collections"], ["PRE_DUE_REMINDER", "Pre-due"]].map(([k, l]) => `<button class="tab ${(state.outboundFilter || "") === k ? "is-active" : ""}" role="tab" aria-selected="${(state.outboundFilter || "") === k}" data-outbound-filter="${k}">${l} <span class="muted">${k ? tasks.filter((t) => t.campaign_type === k).length : tasks.length}</span></button>`).join("")}</div>
+    <div class="tabs" role="tablist" style="margin-bottom:8px">${[["", "All"], ["FRAUD_ALERT", "Unusual spend"], ["CARD_ACTIVATION", "Activation"], ["OFFER_INTIMATION", "Offers"], ["SURPLUS_REFUND", "Surplus refund"], ["DISPUTE_FORM", "Dispute form"], ["COLLECTIONS_OTS", "Collections"], ["PRE_DUE_REMINDER", "Pre-due"]].map(([k, l]) => `<button class="tab ${(state.outboundFilter || "") === k ? "is-active" : ""}" role="tab" aria-selected="${(state.outboundFilter || "") === k}" data-outbound-filter="${k}">${l} <span class="muted">${k ? tasks.filter((t) => t.campaign_type === k).length : tasks.length}</span></button>`).join("")}</div>
     <div class="table-wrap"><table class="data">
       <thead><tr><th>Customer</th><th>Call</th><th>Why</th><th class="num">Amount</th><th>Status</th><th>Outcome</th><th>Actions</th></tr></thead>
       <tbody>${tasks.filter((t) => !state.outboundFilter || t.campaign_type === state.outboundFilter).map((t) => {
         const open = ["QUEUED", "IN_PROGRESS", "NO_ANSWER"].includes(t.status);
-        const tone = { SURPLUS_REFUND: "brand", DISPUTE_FORM: "warn", COLLECTIONS_OTS: "danger", PRE_DUE_REMINDER: "info" }[t.campaign_type] || "plain";
+        const tone = { SURPLUS_REFUND: "brand", DISPUTE_FORM: "warn", COLLECTIONS_OTS: "danger", PRE_DUE_REMINDER: "info", FRAUD_ALERT: "danger", CARD_ACTIVATION: "info", OFFER_INTIMATION: "brand" }[t.campaign_type] || "plain";
         const staff = t.campaign_type === "SURPLUS_REFUND" ? `<button class="btn btn-quiet btn-sm" type="button" data-outbound-bank="${esc(t.task_id)}">Enter bank details</button>`
           : t.campaign_type === "DISPUTE_FORM" ? `<button class="btn btn-quiet btn-sm" type="button" data-outbound-form="${esc(t.reference_id)}">Fill form</button>` : "";
         return `<tr>
@@ -3823,47 +3856,120 @@ async function showCallDetail(sessionId) {
   if (!box) return;
   const data = await api(`${CMS}/unhold/sessions/${sessionId}`);
   const s = data.session;
+  const issues = data.issues || [];
+  const ic = data.issue_counts || { total: issues.length, queries: 0, requests: 0, complaints: 0 };
+  const transcript = data.transcript || [];
+  const catTone = (c) => (c === "COMPLAINT" ? "danger" : c === "REQUEST" ? "info" : "plain");
+  const stTone = (st) => (st === "RESOLVED" ? "ok" : st === "PENDING_APPROVAL" ? "warn" : "plain");
   box.innerHTML = `<div class="card" style="margin-top:0">
-    <div class="card-head"><h2>${esc(s.intent || "Call")}</h2>
-      <span class="muted mono">${shortDateTime(s.started_at)} · ${Math.round(s.duration_seconds / 60)}m</span></div>
-    <p class="hint">${esc(s.summary || "")}</p>
-    <div class="grid grid-3">
-      <div class="list-row"><span class="k">Agent</span><span class="v">${esc(data.agent?.name || "")}</span></div>
-      <div class="list-row"><span class="k">Customer</span><span class="v">${esc(data.customer?.name || "—")}</span></div>
-      <div class="list-row"><span class="k">Outcome</span><span class="v">${esc(s.outcome || s.status)}</span></div>
+    <div class="card-head">
+      <div>
+        <h2>${esc(s.intent || "Live Conversation")}</h2>
+        <p class="hint">${esc(s.summary || "Stored conversation transcript, agent actions, and created issues.")}</p>
+      </div>
+      <span class="muted mono">${shortDateTime(s.started_at)} · ${s.duration_seconds || 0}s · ${esc(s.channel || "VOICE")}</span>
     </div>
-    <h3 style="margin:14px 0 6px">Actions</h3>
+    <div class="grid grid-4" style="margin-bottom:14px">
+      <div class="list-row"><span class="k">Agent</span><span class="v">${esc(data.agent?.name || "—")}</span></div>
+      <div class="list-row"><span class="k">Customer</span><span class="v">${esc(data.customer?.name || "—")} ${data.customer?.mobile ? `<span class="muted">(${esc(data.customer.mobile)})</span>` : ""}</span></div>
+      <div class="list-row"><span class="k">Outcome</span><span class="v">${badge(s.outcome || s.status, s.escalated ? "warn" : "ok")}</span></div>
+      <div class="list-row"><span class="k">Issues Created</span><span class="v mono">${ic.total} (${ic.queries}Q · ${ic.requests}R · ${ic.complaints}C)</span></div>
+    </div>
+
+    <h3 style="margin:14px 0 6px">Created Issues (Queries, Requests &amp; Complaints)</h3>
+    <div class="table-wrap"><table class="data">
+      <thead><tr><th>Issue ID</th><th>Category</th><th>Type</th><th>Workflow</th><th>Status</th><th>Details</th></tr></thead>
+      <tbody>${issues.map((i) => `<tr>
+        <td class="mono">${esc(i.service_request_id)}</td>
+        <td>${badge(i.category, catTone(i.category))}</td>
+        <td class="strong">${esc(humanize(i.catalogue_code || ""))}</td>
+        <td class="mono">${esc(i.workflow_type || "—")}</td>
+        <td>${badge(i.status, stTone(i.status))}</td>
+        <td>${esc((i.description || "").slice(0, 100))}</td></tr>`).join("")
+        || `<tr><td colspan="6" class="muted">No issues logged in this conversation.</td></tr>`}</tbody>
+    </table></div>
+
+    <h3 style="margin:16px 0 6px">Agent Actions</h3>
     <div class="table-wrap"><table class="data">
       <thead><tr><th>When</th><th>Action</th><th>Reference</th><th>Description</th>
         <th class="num">Amount</th></tr></thead>
       <tbody>${(data.actions || []).map((a) => `<tr>
         <td class="muted mono">${shortDateTime(a.acted_at)}</td>
         <td class="strong">${esc(a.action_type)}</td>
-        <td class="mono">${esc(a.reference_type || "")}</td>
+        <td class="mono">${esc(a.reference_id || a.reference_type || "—")}</td>
         <td>${esc(a.description || "")}</td>
         <td class="num">${a.amount_paise ? money(a.amount_paise) : "—"}</td></tr>`).join("")
-        || `<tr><td colspan="5" class="muted">No actions.</td></tr>`}</tbody>
+        || `<tr><td colspan="5" class="muted">No actions recorded.</td></tr>`}</tbody>
     </table></div>
+
+    <h3 style="margin:16px 0 6px">Conversation Transcript (${transcript.length} turns)</h3>
+    <div style="display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto;padding:10px;background:var(--paper);border:1px solid var(--line);border-radius:10px">
+      ${transcript.map((t) => `<div style="padding:8px 10px;border-radius:8px;background:${t.speaker === "CUSTOMER" ? "var(--surface)" : (t.speaker === "SYSTEM" ? "var(--paper)" : "var(--brand-soft, rgba(27,77,255,0.06))")};border:1px solid var(--line)">
+        <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px">
+          <strong class="mono">${esc(t.speaker)}</strong>
+          <span class="muted mono">#${t.sequence_no} · ${shortDateTime(t.spoken_at)}</span>
+        </div>
+        <div style="white-space:pre-wrap;font-size:13px">${esc(t.text)}</div>
+      </div>`).join("") || `<div class="muted">No transcript turns recorded yet.</div>`}
+    </div>
   </div>`;
 }
 
 async function renderFootprint() {
   const body = $("#footprint-body");
   if (!body) return;
-  const [fp, agents] = await Promise.all([
+  const [fp, agents, telCfg, custDir] = await Promise.all([
     api(`${CMS}/unhold/footprint`).catch(() => null),
     api(`${CMS}/unhold/agents`).catch(() => ({ items: [] })),
+    api(`${CMS}/telephony/config`).catch(() => null),
+    api(`${CRM}/customers?limit=50`).catch(() => ({ items: [] })),
   ]);
   if (!fp) { body.innerHTML = `<div class="card"><p class="hint">Unhold is not reachable.</p></div>`; return; }
   const stat = (label, value) => `<div class="stat"><div class="stat-label">${label}</div>
     <div class="stat-value">${value}</div></div>`;
+  const flatAccounts = [];
+  for (const c of (custDir.items || [])) {
+    for (const a of (c.accounts || [])) {
+      flatAccounts.push({
+        account_id: a.account_id,
+        customer_name: c.name || c.full_name || c.customer_full_name || "Customer",
+        program_name: a.program_name || a.programme_code || a.program_id || c.program_id || "",
+        dpd: a.dpd || 0,
+      });
+    }
+  }
+  const studioHtml = typeof window.renderLiveVoiceStudioHtml === "function"
+    ? window.renderLiveVoiceStudioHtml(flatAccounts)
+    : "";
+  const telCard = telCfg ? `
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div>
+          <h2>Gemini Live API &amp; Telephony Connector (Twilio Media Streams)</h2>
+          <p class="hint">Real-time bidirectional voice streaming (8 kHz μ-law ↔ 16/24 kHz PCM) with automatic transcript, action, and issue persistence.</p>
+        </div>
+        <div class="btn-row">
+          ${badge(telCfg.gemini_ready ? `GEMINI LIVE: ${telCfg.live_model}` : "GEMINI KEY NOT SET", telCfg.gemini_ready ? "ok" : "warn")}
+          ${badge(telCfg.configured ? `TWILIO: ${telCfg.from_number}` : "TWILIO ENV PENDING", telCfg.configured ? "ok" : "info")}
+        </div>
+      </div>
+      <div class="grid grid-2" style="gap:10px">
+        <div class="kv"><span class="k">Inbound Voice Webhook (POST)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.inbound_voice_url || "—")}</span></div>
+        <div class="kv"><span class="k">Media Stream WebSocket (WSS)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.media_stream_wss || "—")}</span></div>
+        <div class="kv"><span class="k">Outbound Call Trigger (POST)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.outbound_trigger_url || "—")}</span></div>
+        <div class="kv"><span class="k">Call Status Callback (POST)</span><span class="v mono" style="font-size:12px">${esc(telCfg.webhooks?.status_callback_url || "—")}</span></div>
+      </div>
+    </div>` : "";
   body.innerHTML = `
+    ${studioHtml}
+    <div id="call-detail" style="margin-bottom:16px"></div>
     <div class="card"><div class="grid grid-4">
       ${stat("Sessions", fp.sessions)}
       ${stat("Contained", `${fp.contained} (${fp.sessions ? Math.round(fp.contained * 100 / fp.sessions) : 0}%)`)}
       ${stat("Escalated", fp.escalated)}
       ${stat("Average call", `${Math.floor(fp.average_duration_seconds / 60)}m ${fp.average_duration_seconds % 60}s`)}
     </div></div>
+    ${telCard}
     <div class="card" style="margin-top:16px">
       <div class="card-head"><h2>Actions by type</h2>
         <span class="muted mono">${fp.actions} actions</span></div>
@@ -4090,6 +4196,7 @@ document.addEventListener("submit", async (e) => {
               </div>
             </div>
             <div style="white-space:pre-wrap;line-height:1.5">${esc(res.reply)}</div>
+            ${typeof confidenceLine === "function" ? confidenceLine(res.confidence) : ""}
             ${res.logged_actions?.length ? `
               <div class="table-wrap" style="margin-top:12px"><table class="data">
                 <thead><tr><th>Action Type</th><th>Reference</th><th>Description</th></tr></thead>
@@ -4251,6 +4358,25 @@ document.addEventListener("submit", async (e) => {
               max_percentage_of_tad_bp: Math.round(Number(data.mad_max_pct || 100) * 100),
             },
           };
+        } else if (cat === "REWARDS") {
+          const method = (data.earn_method || "PERCENTAGE").toUpperCase();
+          const elig = String(data.eligible_transaction_types || "*")
+            .split(",")
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean);
+          rules = {
+            earn_method: method,
+            eligible_transaction_types: elig.length ? elig : ["*"],
+            redemption_paise_per_point: Number(data.redemption_paise_per_point || 25),
+            min_redemption_points: Number(data.min_redemption_points || 0),
+          };
+          if (method === "PERCENTAGE") {
+            rules.percentage_bp = Math.round(Number(data.rewards_percentage_pct || 2) * 100);
+            if (data.rewards_cap_points) rules.cap_points = Number(data.rewards_cap_points);
+          } else {
+            rules.flat_points = Number(data.rewards_flat_points || 100);
+            rules.min_txn_amount_paise = rupeesToPaise(data.rewards_min_txn_inr || 0);
+          }
         } else if (cat === "BILLING_CYCLE") {
           const day = Math.min(28, Math.max(1, Number(data.cycle_day || 5)));
           const back = Math.max(1, Number(data.months_back || 12));
@@ -5786,6 +5912,11 @@ document.addEventListener("change", (e) => {
   }
   if (e.target.id === "policy-create-fee-method") {
     state.policyCreateFeeMethod = e.target.value;
+    renderPolicies();
+    return;
+  }
+  if (e.target.id === "policy-create-rewards-method") {
+    state.policyCreateRewardsMethod = e.target.value;
     renderPolicies();
     return;
   }

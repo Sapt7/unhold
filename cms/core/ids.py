@@ -82,6 +82,10 @@ PREFIXES = {
     "eval_case": "evc",
     "eval_run": "evr",
     "eval_result": "evs",
+    "otp": "otp",
+    "signal": "sig",
+    "offer": "ofr",
+    "offer_batch": "ofb",
 }
 
 

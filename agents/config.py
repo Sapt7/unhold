@@ -12,8 +12,24 @@ load_dotenv(BASE_DIR / ".env")
 ADK_APP_NAME = "unstop_voice_agents"
 ADK_TEXT_MODEL = os.getenv("ADK_TEXT_MODEL", "gemini-3.5-flash-lite")
 ADK_LIVE_MODEL = os.getenv(
-    "ADK_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-09-2025"
+    "ADK_LIVE_MODEL", "gemini-3.1-flash-live-preview"
 )
+ADK_LIVE_LANGUAGE_CODE = os.getenv("ADK_LIVE_LANGUAGE_CODE", "en-IN")
+ADK_LIVE_VOICE_NAME = os.getenv("ADK_LIVE_VOICE_NAME", "Kore")
+
+
+def build_live_speech_config():
+    """Return Gemini Live SpeechConfig pinned to Indian English (en-IN) by default."""
+    from google.genai import types
+
+    return types.SpeechConfig(
+        language_code=ADK_LIVE_LANGUAGE_CODE,
+        voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                voice_name=ADK_LIVE_VOICE_NAME
+            )
+        ),
+    )
 
 
 def get_gemini_api_key() -> str | None:

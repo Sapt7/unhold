@@ -111,6 +111,36 @@ def build_outbound_task_brief(task_id: str) -> str:
                 + (f"Transaction: {e.merchant_name} on {e.value_date.isoformat()} for INR "
                    f"{e.transaction_amount_paise / 100:,.2f}\n" if e else "")
                 + (f"Reason given when raised: {d.reason}" if d and d.reason else ""))
+        if t.campaign_type == "FRAUD_ALERT":
+            from cms.models import Authorisation
+
+            a = session.get(Authorisation, t.reference_id) if t.reference_id else None
+            when = a.authorised_at.strftime("%d %b %Y %H:%M") if a and a.authorised_at else "recently"
+            return head + (
+                f"Transaction to confirm: INR {t.amount_due_paise / 100:,.2f} at "
+                f"{(a.merchant_name if a else None) or 'a merchant'} via "
+                f"{a.transaction_channel if a else 'card'} on {when}")
+        if t.campaign_type == "CARD_ACTIVATION":
+            from cms.models import Card
+
+            c = session.get(Card, t.reference_id) if t.reference_id else None
+            return head + (f"Card to activate: {c.card_network} ending {c.card_last_four_digits} "
+                           f"(status {c.card_status})" if c else "Card not found")
+        if t.campaign_type == "OFFER_INTIMATION":
+            from cms.models import Offer
+            from cms.services.offers import OfferService
+
+            o = session.get(Offer, t.reference_id) if t.reference_id else None
+            if not o:
+                return head + "Offer not found"
+            svc = OfferService(session)
+            terms = o.terms or {}
+            return head + (
+                f"Offer: {svc.headline(o)}\nStatus: {o.status} | Valid until "
+                f"{o.valid_until.isoformat()}"
+                + (f" | Rate {o.rate_pct_annual}% a year" if o.rate_pct_annual else "")
+                + (f"\nTenure options: {terms['tenure_options']} months"
+                   if terms.get("tenure_options") else ""))
         return head + (
             f"Bucket: {t.delinquency_bucket} | DPD: {t.dpd} | Amount Due: INR {t.amount_due_paise / 100:,.2f}\n"
             f"OTS Eligible: {t.ots_eligible}")
@@ -124,7 +154,18 @@ def make_dynamic_instruction(role_header: str):
         policy_brief = state.get("program_policy_brief", "")
         task_brief = state.get("outbound_task_brief", "")
         account_id = state.get("account_id", "")
+        is_live_voice = bool(state.get("is_live_voice"))
         parts = [role_header]
+        if is_live_voice:
+            parts.append(
+                "\n--- VOICE & ACCENT ---\n"
+                "Speak strictly in a natural, warm, professional Indian English accent "
+                "(like an Indian banking support specialist from Bengaluru or Mumbai) — "
+                "never use an American, British, or Australian accent. "
+                "Pronounce Indian names and currency naturally in Indian English "
+                "(e.g., 'rupees 12,450', 'lakhs', 'thousands'). "
+                "If the customer speaks in Hindi or Hinglish, respond naturally in Hindi or Hinglish with an authentic Indian accent."
+            )
         if account_id:
             parts.append(f"\nACTIVE ACCOUNT_ID: {account_id}")
         if policy_brief:

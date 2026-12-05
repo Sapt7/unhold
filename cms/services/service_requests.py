@@ -80,6 +80,9 @@ class ServiceRequestService:
                            code="CUSTOMER_REQUIRED")
 
         client_id = account.client_id if account else None
+        if account:
+            override_workflow, override_team_code = self._enforce_policy(
+                account, entry.code, parameters or {}, override_workflow, override_team_code)
         effective_team_code = override_team_code or entry.team
         effective_workflow = (override_workflow or entry.workflow).upper()
         team = (self.teams.team_by_code(client_id, effective_team_code) if client_id else None)
@@ -122,6 +125,16 @@ class ServiceRequestService:
                 self.session.flush()
         return request
 
+    def _enforce_policy(self, account, code, params, workflow, team):
+        """Loan requests follow the program's permissible policy on every channel."""
+        from cms.services.sr_policy import POLICY_REQUIRED_CODES, require_permitted
+        if code not in POLICY_REQUIRED_CODES:
+            return workflow, team
+        amount = params.get("amount_paise") or params.get("principal_paise")
+        ev = require_permitted(self.session, account.account_id, code,
+                               int(amount) if amount else None)
+        return ev["workflow_type"], ev["approval_team"]
+
     def _upgrade_card(self, request: ServiceRequest, params: dict, reason: str) -> dict:
         from cms.models import Card
         from cms.services.cards import CardService
@@ -160,6 +173,14 @@ class ServiceRequestService:
         from cms.models import (AccountLimits, Authorisation, Card, FeeCharge,
                                 LedgerEntry, Settlement)
 
+        params.pop("otp_code", None)  # never persisted
+        if code in ("EMAIL_ADDRESS_CHANGE", "CONTACT_UPDATE") and params.get("email"):
+            from cms.services.otp import OtpService, normalise_email
+
+            params["email"] = normalise_email(params["email"])
+            OtpService(self.session).consume_email_change(
+                account.account_id, params.get("otp_challenge_id"), params["email"])
+            params["email_verified_by"] = "OTP"
         if code == "DOMESTIC_INTL_USAGE":
             scope = str(params.get("scope") or "").upper()
             if scope not in ("DOMESTIC", "INTERNATIONAL"):
@@ -467,12 +488,13 @@ class ServiceRequestService:
         if code == "CARD_BLOCK" and params.get("card_id"):
             from cms.services.blockcodes import BlockCodeService
             mode = str(params.get("mode") or "TEMPORARY").upper()
-            alias = "CARD_PERM_BLOCK" if mode == "PERMANENT" else "CARD_TEMP_BLOCK"
+            alias = {"PERMANENT": "CARD_PERMANENT_BLOCK",
+                     "FRAUD": "CARD_FRAUD_BLOCK"}.get(mode, "CARD_TEMP_BLOCK")
             applied = BlockCodeService(self.session).apply(
                 account_id=request.account_id, alias=alias,
                 reason=params.get("reason") or reason or "Card block requested",
                 actor=actor_user_id, card_id=params["card_id"],
-                event="CRM_STP", allow_permanent=(mode == "PERMANENT"))
+                event="CRM_STP", allow_permanent=(mode in ("PERMANENT", "FRAUD")))
             return {"executed": "CARD_BLOCK", "mode": mode, "alias": alias,
                     "applied_block_code_id": applied.applied_block_code_id,
                     "card_id": params["card_id"]}
@@ -722,6 +744,17 @@ class ServiceRequestService:
             out = RewardService(self.session).redeem(
                 request.account_id, points=int(params["points"]), actor=actor_user_id)
             return {"executed": "REWARDS_REDEMPTION", **out}
+        if code == "REWARDS_ADJUSTMENT" and params.get("points"):
+            from cms.services.rewards import RewardService
+
+            out = RewardService(self.session).adjust(
+                request.account_id,
+                points=int(params["points"]),
+                reason=reason or str(params.get("reason") or "Rewards adjustment"),
+                actor=actor_user_id,
+                source_id=request.service_request_id,
+            )
+            return {"executed": "REWARDS_ADJUSTMENT", **out}
         if code == "DUPLICATE_STATEMENT" and params.get("bill_id"):
             from cms.services.billing import BillingService
             from cms.services.communications import CommunicationService
@@ -991,7 +1024,7 @@ class ServiceRequestService:
                     if bc.card_id == params["card_id"]:
                         bcs.remove(bc.applied_block_code_id, reason=reason, actor=actor_user_id)
                 return {"executed": code, "action": "UNBLOCK", "card_id": params["card_id"]}
-            alias = "CARD_PERM_BLOCK" if code == "PERM_CARD_BLOCK_UNBLOCK" else "CARD_TEMP_BLOCK"
+            alias = "CARD_PERMANENT_BLOCK" if code == "PERM_CARD_BLOCK_UNBLOCK" else "CARD_TEMP_BLOCK"
             applied = bcs.apply(
                 account_id=request.account_id,
                 alias=alias,

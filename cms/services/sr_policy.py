@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from cms.core import clock
 from cms.core.config import settings
-from cms.core.errors import NotFound
+from cms.core.errors import NotFound, PolicyDenied
 from cms.domain.enums import PolicyCategory
 from cms.models import (Account, BlockCode, BucketBalance, BucketBalanceAudit,
                         Delinquency, FeeCharge, LedgerEntry, Policy)
@@ -43,6 +43,13 @@ def _inr(paise: int, currency: str | None = None) -> str:
 #: Every eligibility check a SERVICE_REQUEST policy can carry. The console renders
 #: one section from this list and the agent brief describes each one in words, so
 #: a new check is added here once.
+#: Request types that may only run when the program has an active policy for them,
+#: on every channel (console, API and agents). Without one they are refused.
+POLICY_REQUIRED_CODES = frozenset({"LOAN_CONVERSION", "LOAN_FORECLOSURE"})
+#: Real-time card protection: never held up by a policy lookup.
+POLICY_FREE_CODES = frozenset({"CARD_BLOCK", "CARD_UNBLOCK", "TEMP_CARD_BLOCK_UNBLOCK",
+                               "PERM_CARD_BLOCK_UNBLOCK"})
+
 ELIGIBILITY_CHECKS: list[dict[str, Any]] = [
     {"key": "disallow_current_delinquency", "type": "bool",
      "label": "Not currently overdue",
@@ -324,52 +331,10 @@ class ServiceRequestPolicyService:
         )
         return policy, resolved_fee_code
 
-    def evaluate(
-        self,
-        account_id: str,
-        service_request_code: str,
-        *,
-        fee_policy_code: str | None = None,
-        fee_charge_id: str | None = None,
-        requested_amount_paise: int | None = None,
-    ) -> dict[str, Any]:
-        account = self.session.get(Account, account_id)
-        if not account:
-            raise NotFound("account not found", details={"account_id": account_id})
-
-        sr_code = service_request_code.upper()
-        facts = self.account_facts(account)
-        policy, resolved_fee_code = self.resolve_policy(
-            account,
-            sr_code,
-            fee_policy_code=fee_policy_code,
-            fee_charge_id=fee_charge_id,
-        )
-
-        if not policy:
-            detail = (
-                f"No permissible policy configured for {sr_code}"
-                + (f" attached to fee policy {resolved_fee_code}" if resolved_fee_code else "")
-                + " on this program."
-            )
-            return {
-                "permitted": False,
-                "decision": "DENIED",
-                "reason_code": "POLICY_NOT_CONFIGURED",
-                "workflow_type": None,
-                "approval_team": None,
-                "matched_slab": None,
-                "service_request_code": sr_code,
-                "attached_fee_policy_code": resolved_fee_code,
-                "policy": None,
-                "facts": facts,
-                "gating_checks": [],
-                "failures": [detail],
-                "summary": detail,
-            }
-
-        rules = policy.rules or {}
-        gating = rules.get("gating_criteria") or {}
+    def gating_checks(self, account: Account, sr_code: str, gating: dict, facts: dict,
+                      requested_amount_paise: int | None = None
+                      ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Run every configured eligibility check. Shared by requests and offers."""
         checks: list[dict[str, Any]] = []
         failures: list[str] = []
 
@@ -486,6 +451,56 @@ class ServiceRequestPolicyService:
                                                             requested_amount_paise)
         checks.extend(checks_extra)
         failures.extend(failures_extra)
+        return checks, failures
+
+    def evaluate(
+        self,
+        account_id: str,
+        service_request_code: str,
+        *,
+        fee_policy_code: str | None = None,
+        fee_charge_id: str | None = None,
+        requested_amount_paise: int | None = None,
+    ) -> dict[str, Any]:
+        account = self.session.get(Account, account_id)
+        if not account:
+            raise NotFound("account not found", details={"account_id": account_id})
+
+        sr_code = service_request_code.upper()
+        facts = self.account_facts(account)
+        policy, resolved_fee_code = self.resolve_policy(
+            account,
+            sr_code,
+            fee_policy_code=fee_policy_code,
+            fee_charge_id=fee_charge_id,
+        )
+
+        if not policy:
+            detail = (
+                f"No permissible policy configured for {sr_code}"
+                + (f" attached to fee policy {resolved_fee_code}" if resolved_fee_code else "")
+                + " on this program."
+            )
+            return {
+                "permitted": False,
+                "decision": "DENIED",
+                "reason_code": "POLICY_NOT_CONFIGURED",
+                "workflow_type": None,
+                "approval_team": None,
+                "matched_slab": None,
+                "service_request_code": sr_code,
+                "attached_fee_policy_code": resolved_fee_code,
+                "policy": None,
+                "facts": facts,
+                "gating_checks": [],
+                "failures": [detail],
+                "summary": detail,
+            }
+
+        rules = policy.rules or {}
+        gating = rules.get("gating_criteria") or {}
+        checks, failures = self.gating_checks(account, sr_code, gating, facts,
+                                              requested_amount_paise)
 
         policy_meta = {
             "policy_id": policy.policy_id,
@@ -664,3 +679,15 @@ class ServiceRequestPolicyService:
             "failures": [],
             "summary": f"Permissible with approval from team {team} under {policy.policy_name}.",
         }
+
+
+def require_permitted(session: Session, account_id: str, code: str,
+                      requested_amount_paise: int | None = None) -> dict:
+    """Raise PolicyDenied unless the program's policy for ``code`` allows it."""
+    ev = ServiceRequestPolicyService(session).evaluate(
+        account_id, code, requested_amount_paise=requested_amount_paise)
+    if not ev["permitted"]:
+        raise PolicyDenied(ev["summary"], code=ev.get("reason_code") or "POLICY_DENIED",
+                           details={"service_request_code": code,
+                                    "gating_checks": ev.get("gating_checks") or []})
+    return ev

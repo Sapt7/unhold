@@ -66,7 +66,7 @@ const ACTION_GROUPS = [
   ]],
   ["Statements & contact", [
     ["statement_email", "statement-retrigger", "Send Statement"],
-    ["contact_update", "contact-update", "Mobile / Email Change"],
+    ["contact_update", "contact-update", "Change E-mail"],
     ["contact_update", "address-change", "Address Change"],
   ]],
   ["Account", [
@@ -286,7 +286,9 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
         <div class="field full"><label for="pp-r">Reference (UTR / txn ID)</label><input id="pp-r" name="external_ref" placeholder="e.g. UTR 4421…" /></div>`, "Post payment"));
     case "emi-convert": {
       const eligible = (state.ledger || []).filter((e) => e.direction === "D" && e.ledger_code === "PRINCIPAL" && e.due_amount_paise > 0 && !e.is_billed);
-      return showHtmlModal("Convert purchases to EMI", eligible.length ? f(`
+      const { html: eligHtml, ev: emiEv } = await eligibilityPanel("LOAN_CONVERSION");
+      if (emiEv && !emiEv.permitted) return showHtmlModal("Convert purchases to EMI", emiEv.reason_code === "POLICY_NOT_CONFIGURED" ? `<p class="hint">This program has no EMI conversion policy, so purchases can't be converted.</p>` : eligHtml);
+      return showHtmlModal("Convert purchases to EMI", eligible.length ? f(`${eligHtml}
         <p class="hint full">Pick unbilled purchases. You'll see the EMI and fees before booking.</p>
         <div class="field full"><label>Purchases</label><div style="display:flex;flex-direction:column;gap:4px;max-height:200px;overflow:auto">
           ${eligible.map((e) => `<label class="rbac-feat"><input type="checkbox" name="entry_ids" value="${esc(e.entry_id)}" ${preset.entryId === e.entry_id || (!preset.entryId && eligible.length === 1) ? "checked" : ""} />
@@ -306,10 +308,9 @@ openA360ActionModal = async function openA360ActionModalWB(action, preset = {}) 
         <div class="full btn-row"><button class="btn btn-secondary" type="button" data-statement-download="1">Download PDF</button></div>`, "E-mail statement")
         : `<p class="hint">No statements yet.</p>`);
     case "contact-update":
-      return showHtmlModal("Update mobile or e-mail", f(`
-        <div class="field"><label for="cu-m">Mobile</label><input id="cu-m" name="mobile" inputmode="numeric" pattern="[6-9][0-9]{9}" value="${esc(c.customer.mobile_number || "")}" /></div>
-        <div class="field"><label for="cu-e">E-mail</label><input id="cu-e" name="email" type="email" value="${esc(c.customer.email || "")}" /></div>
-        <p class="hint full">Statements and alerts go to these from now on.</p>`, "Update contact"));
+      return showHtmlModal("Change e-mail", f(`
+        <p class="hint full">Current: ${esc(c.customer.email || "none on file")}. We text a code to the registered mobile ${esc(c.customer.mobile_number ? "••••" + String(c.customer.mobile_number).slice(-4) : "")} to confirm.</p>
+        <div class="field full"><label for="cu-e">New e-mail</label><input id="cu-e" name="email" type="email" required autocomplete="off" /></div>`, "Send code"));
     case "address-change": {
       const { html, ev } = await eligibilityPanel("ADDRESS_CHANGE");
       return showHtmlModal("Update address", f(`${html}
@@ -424,6 +425,15 @@ document.addEventListener("click", (e) => {
   }
 });
 
+/* How sure the agent was on a turn, and whether it stopped for care. */
+function confidenceLine(c) {
+  if (!c) return "";
+  const care = (c.signals || []).length ? `<span class="badge danger">Needs care: ${esc(c.signals.map((x) => humanize(x.signal_type)).join(", "))}</span>` : "";
+  const why = c.low && (c.reasons || []).length ? ` <span class="muted">· ${esc(c.reasons.join("; "))}</span>` : "";
+  return `<p class="hint conf-line" style="margin-top:10px">${badge(`Confidence ${c.pct}%`, c.low ? "warn" : "ok")} ${care}
+    ${c.escalated ? `<span class="badge warn">Handed to a person</span> <span class="muted">${esc(c.escalation_reason || "")}</span>` : ""}${why}</p>`;
+}
+
 /* ---------------- Outbound calls ---------------- */
 
 const DISPUTE_REASONS = ["NOT_RECEIVED", "DUPLICATE_CHARGE", "AMOUNT_MISMATCH", "UNAUTHORISED", "CANCELLED_NOT_REFUNDED", "DEFECTIVE_GOODS", "OTHER"];
@@ -432,6 +442,9 @@ const SAMPLE_REPLY = {
   DISPUTE_FORM: () => "The order was never delivered; the merchant cancelled it but did not refund me. I contacted the merchant by email. The card is with me.",
   COLLECTIONS_OTS: (t) => t.ots_eligible ? `I lost my job and want a one time settlement waiver of INR ${Math.max(1000, Math.round(t.amount_due_paise * 0.25 / 100))}.` : `I will pay INR ${Math.max(500, Math.round(t.amount_due_paise / 100))} in 3 days (promise to pay).`,
   PRE_DUE_REMINDER: (t) => `I will pay INR ${Math.max(500, Math.round(t.amount_due_paise / 100))} in 3 days (promise to pay).`,
+  FRAUD_ALERT: () => "No, I didn't make that payment.",
+  CARD_ACTIVATION: () => "Yes, I got the card. Please activate it.",
+  OFFER_INTIMATION: () => "Yes, please go ahead.",
 };
 
 async function outboundTask(taskId) {
@@ -964,6 +977,14 @@ const CAMPAIGN_TRIGGERS = {
   DISPUTE_FORM: ["call_within_hours", "max_attempts", "reason_codes", "form_fields", "calling_window_ist"],
   PRE_DUE_REMINDER: ["days_before_due", "min_unpaid_amount_paise", "max_attempts_per_bill", "allow_ptp_capture", "calling_window_ist"],
   COLLECTIONS_OTS: ["target_buckets", "min_overdue_paise", "ots_eligible_buckets", "ots_min_dpd", "calling_window_ist"],
+  FRAUD_ALERT: ["min_amount_paise", "multiple_of_average", "lookback_days", "min_history_txns", "pct_of_limit", "high_risk_mccs", "calling_window_ist"],
+  CARD_ACTIVATION: ["min_days_since_issue", "max_days_since_issue", "max_attempts", "calling_window_ist"],
+  OFFER_INTIMATION: ["max_attempts", "calling_window_ist"],
+};
+const OFFER_SIZING = {
+  CREDIT_LIMIT_INCREASE: ["increase_pct", "min_increase_paise", "max_increase_paise", "round_to_paise", "validity_days"],
+  EMI_CONVERSION: ["min_txn_amount_paise", "max_txn_age_days", "tenure_months", "default_tenure_months", "validity_days"],
+  PERSONAL_LOAN: ["target_program_code", "amount_pct_of_limit", "min_amount_paise", "max_amount_paise", "tenure_months", "validity_days"],
 };
 let ELIGIBILITY_DEFS = null;
 
@@ -987,23 +1008,28 @@ function eligibilityInput(def, value) {
 async function eligibilitySection(pol) {
   const cat = (pol.policy_category || "").toUpperCase();
   const rules = pol.rules || {};
-  if (!["SERVICE_REQUEST", "CAMPAIGN", "SUPPORT"].includes(cat)) return { html: "", keys: [] };
+  if (!["SERVICE_REQUEST", "CAMPAIGN", "SUPPORT", "OFFER"].includes(cat)) return { html: "", keys: [] };
   const keys = ["agent_instructions"];
   let checks = "";
-  if (cat === "SERVICE_REQUEST") {
+  if (cat === "SERVICE_REQUEST" || cat === "OFFER") {
     if (!ELIGIBILITY_DEFS) ELIGIBILITY_DEFS = (await api(`${CMS}/eligibility/checks`).catch(() => ({ items: [] }))).items;
     const g = rules.gating_criteria || {};
     keys.push("gating_criteria");
     checks = `<div class="elig-grid">${ELIGIBILITY_DEFS.map((d) => eligibilityInput(d, g[d.key])).join("")}</div>
       <p class="hint" style="margin:6px 0 0">Leave a number empty to switch that check off. Request and amount caps count over the window you set.</p>`;
+    if (cat === "OFFER") {
+      const sizing = OFFER_SIZING[(rules.offer_type || "").toUpperCase()] || [];
+      keys.push(...sizing);
+      checks += `<h4 style="margin:14px 0 6px">Offer size and validity</h4><div class="form-grid" style="margin:0">${flatRules(Object.fromEntries(sizing.filter((k) => k in rules).map((k) => [k, rules[k]]))).map(([k, v]) => ruleInput(k, v)).join("")}</div>`;
+    }
   } else if (cat === "CAMPAIGN") {
     const trig = CAMPAIGN_TRIGGERS[(rules.campaign_type || "").toUpperCase()] || [];
     keys.push(...trig);
     checks = `<div class="form-grid" style="margin:0">${flatRules(Object.fromEntries(trig.filter((k) => k in rules).map((k) => [k, rules[k]]))).map(([k, v]) => ruleInput(k, v)).join("")}</div>`;
   }
   const html = `<section class="full elig-section" aria-labelledby="elig-h">
-    <div class="elig-head"><div><h3 id="elig-h">${cat === "CAMPAIGN" ? "Who gets called & agent instructions" : cat === "SUPPORT" ? "Agent instructions" : "Eligibility & agent instructions"}</h3>
-      <p class="hint">${cat === "CAMPAIGN" ? "When the outbound agent calls, and what it is told." : "Checks the request must pass. Agents follow them once this version is live."}</p></div>
+    <div class="elig-head"><div><h3 id="elig-h">${cat === "CAMPAIGN" ? "Who gets called & agent instructions" : cat === "SUPPORT" ? "Agent instructions" : cat === "OFFER" ? "Who qualifies & agent instructions" : "Eligibility & agent instructions"}</h3>
+      <p class="hint">${cat === "CAMPAIGN" ? "When the outbound agent calls, and what it is told." : cat === "OFFER" ? "Accounts must pass every check to get this offer." : "Checks the request must pass. Agents follow them once this version is live."}</p></div>
       <span class="badge ${pol.status === "ACTIVE" ? "ok" : "warn"}">${pol.status === "ACTIVE" ? "Live for agents" : "Goes live on approval"}</span></div>
     <div class="elig-body">
       <div class="elig-checks">${checks}
@@ -1169,12 +1195,14 @@ renderCalls = async function renderCallsWB(agentId = null) {
         <span class="grow"></span><span class="muted mono">${state.calls.length} sessions${agentId ? " · one agent" : ""}</span>
       </div>
       <div class="table-wrap" style="margin-top:8px"><table class="data">
-        <thead><tr><th>Started</th><th>Agent</th><th>Direction</th><th>Intent</th><th>Outcome</th><th>Sentiment</th><th class="num">Duration</th></tr></thead>
+        <thead><tr><th>Started</th><th>Agent</th><th>Direction</th><th>Intent</th><th>Outcome</th><th>Sentiment</th><th class="num">Confidence</th><th class="num">Duration</th></tr></thead>
         <tbody>${state.calls.map((c) => `<tr class="row-link ${c.escalated ? "row-risk" : ""}" tabindex="0" data-call-id="${esc(c.session_id)}">
           <td class="muted">${shortDateTime(c.started_at)}</td><td>${esc(c.agent_name || c.agent_id)}</td><td>${esc(humanize(c.direction || "INBOUND"))}</td>
           <td>${esc(humanize(c.intent || "—"))}</td><td>${badge(c.outcome || c.status, c.escalated ? "warn" : c.status === "ABANDONED" ? "bad" : "ok")}</td>
-          <td>${esc(humanize(c.sentiment || "—"))}</td><td class="num">${Math.floor(c.duration_seconds / 60)}m ${c.duration_seconds % 60}s</td></tr>`).join("")
-          || `<tr><td colspan="7">${emptyCta({ icon: "wave", title: "No sessions match", text: "Clear the filters to see every call." })}</td></tr>`}</tbody>
+          <td>${esc(humanize(c.sentiment || "—"))}${c.care_flag ? ` <span class="badge danger">${esc(humanize(c.care_flag))}</span>` : ""}</td>
+          <td class="num">${c.confidence_pct == null ? "—" : `<span style="color:${c.confidence_pct < 60 ? "var(--amber)" : "inherit"}">${c.confidence_pct}%</span>`}</td>
+          <td class="num">${Math.floor(c.duration_seconds / 60)}m ${c.duration_seconds % 60}s</td></tr>`).join("")
+          || `<tr><td colspan="8">${emptyCta({ icon: "wave", title: "No sessions match", text: "Clear the filters to see every call." })}</td></tr>`}</tbody>
       </table></div>
     </div>
     <div id="call-detail" style="margin-top:16px"></div>`;
@@ -1201,6 +1229,8 @@ showCallDetail = async function showCallDetailWB(sessionId) {
     <div class="card-head"><div><h2>${esc(humanize(s.intent || "Call"))} · ${esc(data.agent?.name || "")}</h2>
       <p class="hint">${esc(s.summary || "")}</p></div>
       <div class="btn-row">${badge(s.outcome || s.status, s.escalated ? "warn" : "ok")}
+        ${s.confidence_pct != null ? badge(`Lowest confidence ${s.confidence_pct}%`, s.confidence_pct < 60 ? "warn" : "ok") : ""}
+        ${s.care_flag ? `<span class="badge danger">${esc(humanize(s.care_flag))}</span>` : ""}
         ${s.account_id ? `<button class="btn btn-secondary btn-sm" data-open-acct="${esc(s.account_id)}">Open account</button>` : ""}</div></div>
     <div class="two-col">
       <div><h3 style="margin:0 0 8px">Transcript</h3>
@@ -1386,8 +1416,18 @@ window.handleEnhanceForm = async function handleEnhanceForm(kind, data, form) {
       return;
     }
     case "x-a360-contact-update": {
-      const out = await raiseSR("CONTACT_UPDATE", { mobile: data.mobile || null, email: data.email || null }, "Contact details updated");
-      srResultToast(out, "Contact details updated");
+      const otp = await api(`${CMS}/accounts/${state.accountId}/otp/email-change`, { method: "POST", body: { email: data.email } });
+      return showHtmlModal("Enter the code", `<form data-form="x-a360-email-otp" class="form-grid">
+        <p class="hint full">Ask the customer for the 6-digit code sent to ${esc(otp.sent_to)}. It expires in ${Math.round(otp.expires_in_seconds / 60)} minutes.${otp.dev_code ? ` <span class="muted">Test code: ${esc(otp.dev_code)}</span>` : ""}</p>
+        <input type="hidden" name="challenge_id" value="${esc(otp.challenge_id)}" />
+        <input type="hidden" name="email" value="${esc(data.email)}" />
+        <div class="field"><label for="otp-c">Code</label><input id="otp-c" name="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" /></div>
+        <div class="full"><button class="btn" type="submit">Verify and change e-mail</button></div></form>`);
+    }
+    case "x-a360-email-otp": {
+      await api(`${CMS}/accounts/${state.accountId}/otp/email-change/verify`, { method: "POST", body: { challenge_id: data.challenge_id, code: data.code, email: data.email } });
+      const out = await raiseSR("CONTACT_UPDATE", { email: data.email, otp_challenge_id: data.challenge_id }, "E-mail changed after code check");
+      srResultToast(out, `E-mail changed to ${data.email}`);
       return done(null);
     }
     case "x-a360-address-change": {
@@ -1450,6 +1490,7 @@ window.handleEnhanceForm = async function handleEnhanceForm(kind, data, form) {
           <div class="bubble CUSTOMER">${esc(data.customer_response)}</div>
           <div class="bubble AGENT">${esc(turn.reply || "")}</div></div>
         ${(turn.tool_traces || []).length ? `<h3 style="margin:12px 0 6px">What the agent did</h3><div class="timeline">${turn.tool_traces.map((tr) => `<div class="tl-item ${tr.result?.ok === false ? "" : "ok"}"><div class="tl-title mono">${esc(tr.tool)}</div><div class="tl-meta">${esc(tr.result?.message || tr.result?.summary || tr.result?.task_status || tr.result?.status || (tr.result?.ok ? "ok" : ""))}</div></div>`).join("")}</div>` : ""}
+        ${confidenceLine(turn.confidence)}
         <p class="hint" style="margin-top:10px">Task status: ${badge(res.task?.status || "—")}</p>`);
       refreshOutboundViews();
       return;

@@ -78,6 +78,16 @@ CHART: tuple[LedgerAccountDef, ...] = (
         description="Refundable excess: overpayments beyond the outstanding "
                     "balance and refunds that leave the customer in credit."),
     LedgerAccountDef(
+        LedgerCode.REWARDS_LIABILITY, "Rewards points liability", LedgerClass.LIABILITY, "C",
+        receivable=False, system=False,
+        description="Bank liability for reward points earned or adjusted onto the "
+                    "customer's account; extinguished on redemption or refund reversal."),
+    LedgerAccountDef(
+        LedgerCode.REWARDS_EXPENSE, "Rewards program expense", LedgerClass.EXPENSE, "D",
+        receivable=False, system=True,
+        description="System account: bank's loyalty expense counterparty for rewards "
+                    "liability accrual and adjustments."),
+    LedgerAccountDef(
         LedgerCode.FEE, "Fee income", LedgerClass.INCOME, "C",
         description="Joining, annual, replacement, processing and other fees."),
     LedgerAccountDef(

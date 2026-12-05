@@ -223,6 +223,97 @@ class InProcessCmsGateway:
             return {"dispute_id": task.reference_id, "dispute_form_id": form.dispute_form_id,
                     "reason_code": form.reason_code, "task_status": task.status}
 
+    def outreach(self, action: str, task_id: str, *, actor: str,
+                 voice_session_id: str | None, **kwargs) -> dict[str, Any]:
+        """Fraud-alert and card-activation call results."""
+        from cms.services.outreach import OutreachService
+
+        with session_scope() as session:
+            svc = OutreachService(session)
+            if action == "genuine":
+                task = svc.confirm_genuine(task_id, actor=actor, voice_session_id=voice_session_id)
+                return {"task_id": task.task_id, "status": task.status}
+            if action == "fraud":
+                return svc.report_fraud(task_id, actor=actor, note=kwargs.get("note") or "",
+                                        voice_session_id=voice_session_id)
+            return svc.activate_card(task_id, actor=actor, voice_session_id=voice_session_id)
+
+    def offer_decision(self, task_id: str, *, accept: bool, actor: str,
+                       voice_session_id: str | None, tenure_months: int | None = None,
+                       reason: str = "") -> dict[str, Any]:
+        from cms.core.errors import NotFound
+        from cms.models import OutboundCampaignTask
+        from cms.services.offers import OfferService
+
+        with session_scope() as session:
+            task = session.get(OutboundCampaignTask, task_id)
+            if not task or task.reference_type != "OFFER":
+                raise NotFound("offer call not found", details={"task_id": task_id})
+            svc = OfferService(session)
+            if accept:
+                out = svc.accept(task.reference_id, actor=actor, via="VOICE",
+                                 tenure_months=tenure_months, voice_session_id=voice_session_id)
+            else:
+                out = svc.decline(task.reference_id, actor=actor, reason=reason, via="VOICE",
+                                  voice_session_id=voice_session_id)
+            return {"offer_id": out["offer"]["offer_id"], "status": out["offer"]["status"],
+                    "headline": out["offer"]["headline"], **(out.get("result") or {})}
+
+    def raise_signal(self, account_id: str, signal_type: str, *, severity: str,
+                     evidence: str | None, actor: str,
+                     voice_session_id: str | None) -> dict[str, Any]:
+        from cms.services.signals import SignalService
+
+        with session_scope() as session:
+            svc = SignalService(session)
+            sig = svc.raise_signal(account_id, signal_type, severity=severity, evidence=evidence,
+                                   source="AGENT", actor=actor,
+                                   voice_session_id=voice_session_id)
+            if voice_session_id:
+                vs = session.get(VoiceSession, voice_session_id)
+                if vs and not vs.care_flag:
+                    vs.care_flag = signal_type
+            return svc.serialize(sig)
+
+    def active_signals(self, account_id: str) -> list[dict[str, Any]]:
+        from cms.services.signals import SignalService
+
+        with session_scope() as session:
+            svc = SignalService(session)
+            return [svc.serialize(s) for s in svc.active_for_account(account_id)]
+
+    def record_turn_confidence(self, session_id: str | None, pct: int, low: bool) -> int:
+        """Keep the call's lowest score, stamp this turn's actions, return the low streak."""
+        if not session_id:
+            return 0
+        from sqlalchemy import select as _select
+
+        with session_scope() as session:
+            vs = session.get(VoiceSession, session_id)
+            if not vs:
+                return 0
+            vs.confidence_pct = pct if vs.confidence_pct is None else min(vs.confidence_pct, pct)
+            vs.low_confidence_turns = (vs.low_confidence_turns or 0) + 1 if low else 0
+            for action in session.scalars(_select(VoiceAction).where(
+                    VoiceAction.session_id == session_id, VoiceAction.confidence_pct.is_(None))):
+                action.confidence_pct = pct
+            return vs.low_confidence_turns
+
+    def issue_email_otp(self, account_id: str, new_email: str, actor: str) -> dict[str, Any]:
+        from cms.services.otp import OtpService
+
+        with session_scope() as session:
+            return OtpService(session).issue_email_change(account_id, new_email, actor)
+
+    def verify_email_otp(self, account_id: str, challenge_id: str, code: str,
+                         new_email: str) -> dict[str, Any]:
+        from cms.services.otp import OtpService
+
+        # A wrong code comes back as a result, so this commit keeps the attempt count.
+        with session_scope() as session:
+            return OtpService(session).verify_email_change(
+                account_id, challenge_id, code, new_email)
+
     def mark_session_escalated(self, session_id: str | None, reason: str) -> None:
         if not session_id:
             return

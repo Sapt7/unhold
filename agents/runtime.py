@@ -22,17 +22,20 @@ from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from agents.config import ADK_APP_NAME, ADK_LIVE_MODEL, ADK_TEXT_MODEL, has_gemini_api_key
-from agents.inbound import build_inbound_root_agent
+from agents.inbound import build_inbound_live_voice_agent, build_inbound_root_agent
 from agents.instructions import build_outbound_task_brief, build_program_policy_brief
+from agents import guardrails
+from agents.outbound import risk_and_offers
 from agents.outbound import (build_collections_ots_agent, build_dispute_form_agent,
                              build_pre_due_reminder_agent, build_surplus_refund_agent)
 from agents.tools import (
     CURRENT_AGENT_CODE,
     CURRENT_ACCOUNT_ID,
     CURRENT_CALLER_VERIFIED,
+    CURRENT_TURN_GUARD,
     CURRENT_VOICE_SESSION_ID,
     answer_customer_query,
     capture_beneficiary_bank_details,
@@ -46,7 +49,7 @@ from agents.tools import (
 from cms.core.db import session_scope
 from cms.core.ids import new
 from cms.core.pii import mask_text
-from cms.models import Account, OutboundCampaignTask, VoiceAction, VoiceAgent, VoiceSession
+from cms.models import Account, OutboundCampaignTask, VoiceAction, VoiceAgent, VoiceSession, VoiceTurn
 from cms.services.conversation_store import ConversationStore
 
 logger = logging.getLogger(__name__)
@@ -98,6 +101,7 @@ _AGENT_META = {
         ["DISPUTE_FORM", "CHARGEBACK", "UNRECOGNISED_AUTHORISATION"],
     ),
 }
+_AGENT_META.update(risk_and_offers.AGENT_META)
 
 
 def _ensure_voice_agent(db, mode: str) -> VoiceAgent:
@@ -161,14 +165,18 @@ def _ensure_voice_session(
 
 def _build_agent(mode: str, *, live: bool = False):
     mdl = ADK_LIVE_MODEL if live else ADK_TEXT_MODEL
-    if mode == "PRE_DUE_REMINDER":
+    if mode in ("PRE_DUE_REMINDER", "OUTBOUND_PRE_DUE_REMINDER"):
         return build_pre_due_reminder_agent(model=mdl)
-    if mode == "COLLECTIONS_OTS":
+    if mode in ("COLLECTIONS_OTS", "OUTBOUND_COLLECTIONS_OTS"):
         return build_collections_ots_agent(model=mdl)
     if mode == "SURPLUS_REFUND":
         return build_surplus_refund_agent(model=mdl)
     if mode == "DISPUTE_FORM":
         return build_dispute_form_agent(model=mdl)
+    if mode in risk_and_offers.BUILDERS:
+        return risk_and_offers.BUILDERS[mode](model=mdl)
+    if live:
+        return build_inbound_live_voice_agent(model=mdl)
     return build_inbound_root_agent(model=mdl)
 
 
@@ -268,11 +276,21 @@ def _local_policy_fallback(
         return _surplus_fallback(message, task_id)
     if mode == "DISPUTE_FORM":
         return _dispute_fallback(message, task_id)
+    if mode in risk_and_offers.FALLBACKS:
+        return risk_and_offers.FALLBACKS[mode](message, task_id)
 
     if "escalat" in low or "supervisor" in low or "human" in low:
         res = escalate_to_human_agent(message)
         actions.append({"tool": "escalate_to_human_agent", "result": res})
         return "I have escalated your session to a human specialist right away.", actions
+
+    status_q = _status_query_code(low)
+    if status_q:
+        qres = answer_customer_query(account_id, status_q)
+        actions.append({"tool": "answer_customer_query", "result": qres})
+        return (f"[{status_q.replace('_', ' ').title()}] "
+                f"{json.dumps(qres.get('result', {}), default=str)} "
+                f"(Logged Query SR: {qres.get('service_request_id')})", actions)
 
     if ("promise" in low or "ptp" in low or "will pay" in low) and task_id:
         amt = _extract_inr_paise(message, default_paise=100000)
@@ -419,6 +437,37 @@ def _local_policy_fallback(
     )
 
 
+_ASKING = ("status", "did i", "have i", "what", "when", "why", "which", "show",
+           "tell me", "am i", "do i", "is my", "was my", "how much", "history", "?")
+
+
+def _status_query_code(low: str) -> str | None:
+    """Questions that would otherwise fall into a request branch (settle, waive,
+    promise, limit) or that no keyword covered."""
+    asking = any(w in low for w in _ASKING)
+    if ("did you call" in low or "you called" in low or "was this call" in low
+            or "call from the bank" in low or "really the bank" in low):
+        return "CALL_VERIFICATION"
+    if "offer" in low and asking:
+        return "PRE_APPROVED_OFFERS"
+    if "waiv" in low and ("eligib" in low or "will my" in low or "how much more" in low
+                          or "qualify" in low):
+        return "FEE_WAIVER_ELIGIBILITY"
+    if asking and "waiv" not in low and ("interest" in low or "finance charge" in low
+                   or "late payment charge" in low or "late fee" in low):
+        return "INTEREST_CHARGE_EXPLANATION"
+    if asking and ("promise" in low or "ptp" in low):
+        return "PROMISE_TO_PAY_STATUS"
+    if asking and ("settlement" in low or "ots" in low.split()):
+        return "SETTLEMENT_STATUS"
+    if "limit" in low and ("history" in low or "changed" in low or "reduced" in low
+                           or "went down" in low or "went up" in low):
+        return "LIMIT_CHANGE_HISTORY"
+    if "consent" in low:
+        return "CONSENTS_ON_FILE"
+    return None
+
+
 def _gated_request(account_id: str, code: str, message: str, params: dict | None = None,
                    label: str | None = None) -> tuple[str, list[dict[str, Any]]]:
     actions: list[dict[str, Any]] = []
@@ -498,11 +547,48 @@ def _finalize_turn_sync(vs_id: str, reply_text: str) -> list[dict[str, Any]]:
         ]
 
 
+def _append_voice_turn_sync(
+    vs_id: str,
+    speaker: str,
+    text: str,
+    *,
+    voice_action_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist one live utterance or tool event in order on VoiceTurn (masked)."""
+    clean = (text or "").strip()
+    if not clean:
+        return {}
+    with session_scope() as db:
+        turn = ConversationStore(db).append_turn(
+            vs_id, speaker.upper()[:12], clean, voice_action_id=voice_action_id)
+        return {
+            "turn_id": turn.turn_id,
+            "sequence_no": turn.sequence_no,
+            "speaker": turn.speaker,
+            "text": turn.text,
+            "voice_action_id": turn.voice_action_id,
+        }
+
+
 def _close_voice_session_sync(vs_id: str) -> None:
     with session_scope() as db:
         vs = db.get(VoiceSession, vs_id)
-        if vs and vs.session_status == "ACTIVE":
+        if not vs:
+            return
+        if vs.session_status == "ACTIVE" or vs.ended_at is None:
             ConversationStore(db).close_session(vs_id)
+        actions = list(
+            db.scalars(
+                select(VoiceAction)
+                .where(VoiceAction.session_id == vs_id)
+                .order_by(VoiceAction.acted_at.asc())
+            )
+        )
+        if actions and not vs.summary:
+            bits = [f"{a.action_type}:{a.reference_id or ''}" for a in actions[:5]]
+            vs.summary = f"Live call completed with {len(actions)} agent action(s): {', '.join(bits)}"[:400]
+        if not vs.outcome:
+            vs.outcome = "ESCALATED" if vs.escalated else "RESOLVED"
 
 
 def _record_turn_sync(vs_id: str, speaker: str, text: str,
@@ -574,7 +660,13 @@ async def run_agent_turn(
         recorded_calls: list[dict[str, Any]] = []
         reply_text = ""
 
-        if has_gemini_api_key():
+        check = await asyncio.to_thread(guardrails.begin_turn, account_id, vs_id, message)
+        tok_guard = CURRENT_TURN_GUARD.set(check.guard)
+        if check.care_reply:
+            # A high-severity care signal: no automation on this turn.
+            engine_used = "care_handoff"
+            reply_text = check.care_reply
+        elif has_gemini_api_key():
             agent = _build_agent(mode_u, live=False)
             runner = Runner(
                 agent=agent,
@@ -631,9 +723,11 @@ async def run_agent_turn(
             recorded_calls = [{"tool": t["tool"], "result": t.get("result"), "arguments": None}
                               for t in tool_traces]
 
+        CURRENT_TURN_GUARD.reset(tok_guard)
         await asyncio.to_thread(_record_tool_calls_sync, vs_id, agent_code,
                                 customer_turn_id, recorded_calls)
         await asyncio.to_thread(_record_turn_sync, vs_id, "AGENT", reply_text, agent_code)
+        confidence = await asyncio.to_thread(guardrails.end_turn, vs_id, check, tool_traces)
         logged_actions = await asyncio.to_thread(_finalize_turn_sync, vs_id, reply_text)
 
         return {
@@ -643,8 +737,10 @@ async def run_agent_turn(
             "reply": reply_text,
             "tool_traces": tool_traces,
             "logged_actions": logged_actions,
+            "confidence": confidence,
         }
     finally:
+        CURRENT_TURN_GUARD.set(None)
         CURRENT_VOICE_SESSION_ID.reset(tok_sid)
         CURRENT_AGENT_CODE.reset(tok_agent)
         CURRENT_CALLER_VERIFIED.reset(tok_ver)
@@ -720,12 +816,18 @@ async def run_live_voice_session(
                 "account_id": account_id,
                 "program_policy_brief": policy_brief,
                 "outbound_task_brief": task_brief,
+                "is_live_voice": True,
             },
         )
         queue = LiveRequestQueue()
+        from agents.config import build_live_speech_config
+
         run_config = RunConfig(
             streaming_mode=StreamingMode.BIDI,
             response_modalities=["AUDIO"],
+            speech_config=build_live_speech_config(),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
         )
 
         async def _upstream():
@@ -740,19 +842,56 @@ async def run_live_voice_session(
                         pcm = base64.b64decode(msg["data"])
                         queue.send_realtime(types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"))
                     elif mtype == "text" and msg.get("text"):
-                        queue.send_content(
-                            types.Content(role="user", parts=[types.Part(text=msg["text"])])
-                        )
+                        user_txt = str(msg["text"]).strip()
+                        if user_txt:
+                            await asyncio.to_thread(_append_voice_turn_sync, vs_id, "CUSTOMER", user_txt)
+                            queue.send_content(
+                                types.Content(role="user", parts=[types.Part(text=user_txt)])
+                            )
             except WebSocketDisconnect:
                 queue.close()
 
         async def _downstream():
+            in_buf: list[str] = []
+            out_buf: list[str] = []
             async for event in runner.run_live(
                 user_id=account_id,
                 session_id=vs_id,
                 live_request_queue=queue,
                 run_config=run_config,
             ):
+                # Capture native input/output speech transcriptions from Gemini Live API
+                in_tr = getattr(event, "input_transcription", None)
+                if in_tr and getattr(in_tr, "text", None):
+                    in_buf.append(in_tr.text)
+                    await websocket.send_json({
+                        "type": "input_transcript",
+                        "text": in_tr.text,
+                        "finished": bool(getattr(in_tr, "finished", False)),
+                    })
+                    if getattr(in_tr, "finished", False):
+                        full_in = "".join(in_buf).strip()
+                        in_buf.clear()
+                        if full_in:
+                            await asyncio.to_thread(_append_voice_turn_sync, vs_id, "CUSTOMER", full_in)
+
+                out_tr = getattr(event, "output_transcription", None)
+                if out_tr and getattr(out_tr, "text", None):
+                    out_buf.append(out_tr.text)
+                    await websocket.send_json({
+                        "type": "output_transcript",
+                        "text": out_tr.text,
+                        "finished": bool(getattr(out_tr, "finished", False)),
+                    })
+                    if getattr(out_tr, "finished", False):
+                        full_out = "".join(out_buf).strip()
+                        out_buf.clear()
+                        if full_out:
+                            await asyncio.to_thread(_append_voice_turn_sync, vs_id, "AGENT", full_out)
+
+                if getattr(event, "interrupted", False):
+                    await websocket.send_json({"type": "interrupted"})
+
                 if event.content and event.content.parts:
                     for part in event.content.parts:
                         if getattr(part, "inline_data", None) and part.inline_data.data:
@@ -763,13 +902,32 @@ async def run_live_voice_session(
                             })
                         if getattr(part, "text", None):
                             await websocket.send_json({"type": "text", "text": part.text})
+                            await asyncio.to_thread(_append_voice_turn_sync, vs_id, "AGENT", part.text)
                         if getattr(part, "function_response", None):
                             fr = part.function_response
+                            resp_obj = fr.response if isinstance(fr.response, dict) else {"result": fr.response}
+                            sr_id = resp_obj.get("service_request_id")
                             await websocket.send_json({
                                 "type": "tool",
                                 "name": fr.name,
-                                "result": fr.response,
+                                "result": resp_obj,
+                                "service_request_id": sr_id,
                             })
+                            summary_txt = f"[TOOL {fr.name}]" + (f" created {sr_id}" if sr_id else "")
+                            await asyncio.to_thread(_append_voice_turn_sync, vs_id, "SYSTEM", summary_txt)
+
+                if getattr(event, "turn_complete", False):
+                    if in_buf:
+                        full_in = "".join(in_buf).strip()
+                        in_buf.clear()
+                        if full_in:
+                            await asyncio.to_thread(_append_voice_turn_sync, vs_id, "CUSTOMER", full_in)
+                    if out_buf:
+                        full_out = "".join(out_buf).strip()
+                        out_buf.clear()
+                        if full_out:
+                            await asyncio.to_thread(_append_voice_turn_sync, vs_id, "AGENT", full_out)
+                    await websocket.send_json({"type": "turn_complete"})
 
         up_task = asyncio.create_task(_upstream())
         down_task = asyncio.create_task(_downstream())

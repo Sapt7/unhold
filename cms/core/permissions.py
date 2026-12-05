@@ -22,6 +22,15 @@ _RULES: list[tuple[str, str, tuple]] = [
     ("POST", "/cms/v1/customers/{}/addresses", (("support", "contact_update"),)),
     ("POST", "/cms/v1/customers/{}/ovds", (("support", "contact_update"),)),
     ("POST", "/cms/v1/customers/{}/consents", (("support", "contact_update"),)),
+    ("POST", "/cms/v1/accounts/{}/otp/email-change", (("support", "contact_update"),)),
+    # offers
+    ("POST", "/cms/v1/offers/generate", (("offers", "generate_offers"),)),
+    ("POST", "/cms/v1/offers/campaign", (("offers", "run_offer_campaign"),)),
+    ("POST", "/cms/v1/offers/{}/accept", (("offers", "decide_offers"),)),
+    ("POST", "/cms/v1/offers/{}/decline", (("offers", "decide_offers"),)),
+    ("POST", "/cms/v1/accounts/{}/otp/email-change/verify", (("support", "contact_update"),)),
+    ("POST", "/cms/v1/accounts/{}/signals", (("support", "view_details"),)),
+    ("POST", "/cms/v1/signals/{}/resolve", (("requests", "update_request"), ("operations", "approve_nstp"))),
     ("POST", "/cms/v1/customers/{}/beneficiaries", (("support", "surplus_withdrawal"),)),
     ("POST", "/cms/v1/accounts", (("admin", "manage_access"),)),
     ("POST", "/cms/v1/accounts/{}/upi-handles", (("support", "channel_controls"),)),
@@ -128,6 +137,10 @@ _RULES: list[tuple[str, str, tuple]] = [
     ("POST", "/cms/v1/unhold/campaigns/tasks/{}/outcome", (("agents", "view_agents"),)),
     ("POST", "/cms/v1/unhold/campaigns/tasks/{}/beneficiary",
      (("support", "surplus_withdrawal"), ("agents", "view_agents"))),
+    # telephony connector (Twilio Programmable Voice + Media Streams)
+    ("POST", "/cms/v1/telephony/twilio/inbound", READ),
+    ("POST", "/cms/v1/telephony/twilio/status", READ),
+    ("POST", "/cms/v1/telephony/twilio/outbound", (("agents", "view_agents"),)),
 ]
 
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
