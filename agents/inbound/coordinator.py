@@ -2,7 +2,7 @@
 
 Hierarchy:
   inbound_coordinator (root LlmAgent)
-   ├── query_specialist (28 read-only Core CMS queries)
+   ├── query_specialist (45 read-only Core CMS queries)
    ├── request_specialist (policy pre-flight gate + 27 service requests)
    └── dispute_complaint_specialist (9 complaints & disputes)
 """
@@ -11,6 +11,21 @@ from __future__ import annotations
 from google.adk.agents import LlmAgent
 
 from agents.config import ADK_TEXT_MODEL
+from cms.domain import catalogue as _catalogue
+
+ALL_QUERY_CODES_CSV = "; ".join(
+    f"{e.code} ({e.name})" for e in _catalogue.ENTRIES if e.category == "QUERY"
+)
+# A question about whether something would happen is answered, never acted on.
+QUESTION_RULE = (
+    "- A QUESTION IS NOT A REQUEST. 'Will my fee be waived?', 'Am I eligible for...?', "
+    "'Do I have offers?' or 'What is the status of...?' get an answer only: use the "
+    "matching query (FEE_WAIVER_ELIGIBILITY, LOAN_ELIGIBILITY, PRE_APPROVED_OFFERS, "
+    "SETTLEMENT_STATUS, PROMISE_TO_PAY_STATUS, TICKET_STATUS). Log a request only after "
+    "the customer clearly asks for it to be done.\n"
+    "- 'Did you call me?' or 'Was that call really from the bank?': use CALL_VERIFICATION and "
+    "repeat its safety line.\n"
+)
 from agents.instructions import make_dynamic_instruction
 from agents.tools import (
     answer_customer_query,
@@ -42,6 +57,8 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "- BASE RULE: All query-type requests do NOT require any policy lookup or pre-flight "
             "approval. Answer immediately from authoritative Core CMS data using "
             "`answer_customer_query` with the most specific query_code (this auto-logs the query).\n"
+            f"- AVAILABLE QUERY CODES: {ALL_QUERY_CODES_CSV}.\n"            + QUESTION_RULE +
+
             "- If a program SUPPORT policy for [QUERY / *] or a specific query_code overrides this "
             "behavior below, follow that configured support policy.\n"
             "- Quote monetary amounts clearly in INR (100 paise = INR 1). Never invent balances or dates."
@@ -64,6 +81,7 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
         ),
         instruction=make_dynamic_instruction(
             "You are the Unstop Request Specialist. Follow the active program policies strictly:\n"
+            + QUESTION_RULE +
             "1. GATED REQUESTS: ONLY call `check_permissible_policy` FIRST for request types that "
             "appear under ACTIVE PROGRAM PERMISSIBLE SERVICE REQUEST POLICIES (e.g. FEE_WAIVER, "
             "INTEREST_WAIVER, LIMIT_INCREASE, SUPPLEMENTARY_CARD, ADDON_CARD, CARD_UPGRADE, "
@@ -159,7 +177,8 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "You are Unstop's Inbound Customer Support Coordinator for Sunrise Small Finance Bank.\n"
             "- Greet the customer warmly, understand their intent, and route to ONLY one of these "
             "exact sub-agent names via `transfer_to_agent` (never invent other agent names):\n"
-            "  * `query_specialist` for any informational question.\n"
+            "  * `query_specialist` for any informational question, including whether something "
+            "would be allowed, waived or offered.\n"
             "  * `request_specialist` for any action or service request (including waivers, payment links, billing cycle change, loans, cards, statements, OTS).\n"
             "  * `dispute_complaint_specialist` for any dispute, fraud, or complaint.\n"
             "- Use `escalate_to_human_agent` if the customer explicitly asks for a human supervisor "
@@ -169,8 +188,58 @@ def build_inbound_root_agent(*, model: str | None = None) -> LlmAgent:
             "with empathy, do not sell or collect, and offer a human specialist.\n"
             "- A tool may answer LOW_CONFIDENCE: ask the customer to confirm in their own words "
             "before trying again. CUSTOMER_NEEDS_CARE: do not retry; offer a specialist.\n"
+            + QUESTION_RULE +
             "- Keep responses concise, accurate, and polite. All currency is INR."
         ),
         tools=[get_account_overview, flag_customer_vulnerability, escalate_to_human_agent],
         sub_agents=[query_specialist, request_specialist, dispute_specialist],
+    )
+
+
+def build_inbound_live_voice_agent(model: str | None = None) -> LlmAgent:
+    """Single-agent unified Inbound Voice Agent for Gemini Live API (BIDI streaming).
+
+    Avoids multi-agent `transfer_to_agent` handoffs during a live audio stream,
+    which tear down and restart the Gemini Live WebSocket. All query, request,
+    waiver, and complaint tools execute inline in the same low-latency voice session.
+    """
+    mdl = model or ADK_TEXT_MODEL
+    return LlmAgent(
+        name="unstop_live_voice_agent",
+        model=mdl,
+        description="Unified real-time Gemini Live voice agent for Unstop Core CMS.",
+        instruction=make_dynamic_instruction(
+            "You are Unstop's live AI voice support agent for Sunrise Small Finance Bank.\n"
+            "Always speak English with a natural, warm, professional Indian English accent "
+            "(never American or British), concisely as on a real phone call (2-3 short sentences per reply).\n"
+            "Handle every query, service request, waiver, and complaint directly using your tools without transferring:\n"
+            "1. QUERIES: Call `get_account_overview` (returns balance, limits, `latest_bill` with last billed amount / TAD / MAD / due date / statement date, delinquency, cards, loans) "
+            f"or `answer_customer_query` with ANY of these exact `query_code` values: {ALL_QUERY_CODES_CSV}. "
+            "Always speak INR amounts clearly.\n"
+            + QUESTION_RULE +
+            "2. WAIVER REQUESTS (`FEE_WAIVER` / `INTEREST_WAIVER`): ALWAYS call `list_waivable_transactions` FIRST to find "
+            "the exact POSTED parent `fee_charge_id` (or EMI interest `entry_id`), then call `check_permissible_policy`, "
+            "and pass `{\"fee_charge_id\": \"...\"}` (or `{\"entry_id\": \"...\"}`) in `parameters_json` to `log_service_request`.\n"
+            "3. GATED SERVICE REQUESTS (`LIMIT_INCREASE`, `SUPPLEMENTARY_CARD`, `ADDON_CARD`, `CARD_UPGRADE`, `ONE_TIME_SETTLEMENT`): "
+            "Call `check_permissible_policy` FIRST; if permitted, call `log_service_request`.\n"
+            "4. STANDARD SUPPORT REQUESTS (`BILLING_CYCLE_CHANGE`, `PAYMENT_LINK`, `LOAN_CONVERSION`, `LOAN_FORECLOSURE`, "
+            "`LOAN_CANCELLATION`, `SURPLUS_WITHDRAWAL`, `EMAIL_ADDRESS_CHANGE`, `TEMPORARY_ADDRESS_CHANGE`, "
+            "`PERMANENT_ADDRESS_CHANGE`, `STATEMENT_RETRIGGER`, `CARD_REPLACEMENT`, `REWARDS_ADJUSTMENT`, "
+            "`TEMP_CARD_BLOCK_UNBLOCK`, `PERM_CARD_BLOCK_UNBLOCK`, `ACCOUNT_BLOCK_UNBLOCK`, `CHANNEL_LIMIT_UPDATE`, `ACCOUNT_CLOSURE`): "
+            "Call `log_service_request` directly with the required `parameters_json`.\n"
+            "5. COMPLAINTS & DISPUTES (`CHARGEBACK`, `FRAUD`, `INCORRECT_CHARGE`, `BUREAU_DISPUTE`, `PAYMENT_NOT_REFLECTED`, "
+            "`EXCESS_INTEREST_CHARGED`, `UNRECOGNISED_AUTHORISATION`, `BLOCK_CODE_DISPUTE`, `SERVICE_QUALITY`): "
+            "Call `log_complaint_or_dispute` directly (inspect `RECENT_TRANSACTIONS` first if an `entry_id` is needed).\n"
+            "6. Always quote the created Service Request ID aloud and ask if there is anything else you can help with."
+        ),
+        tools=[
+            get_account_overview,
+            answer_customer_query,
+            list_waivable_transactions,
+            check_permissible_policy,
+            log_service_request,
+            log_complaint_or_dispute,
+            flag_customer_vulnerability,
+            escalate_to_human_agent,
+        ],
     )

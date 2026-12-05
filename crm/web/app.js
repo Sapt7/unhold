@@ -3918,14 +3918,29 @@ async function showCallDetail(sessionId) {
 async function renderFootprint() {
   const body = $("#footprint-body");
   if (!body) return;
-  const [fp, agents, telCfg] = await Promise.all([
+  const [fp, agents, telCfg, custDir] = await Promise.all([
     api(`${CMS}/unhold/footprint`).catch(() => null),
     api(`${CMS}/unhold/agents`).catch(() => ({ items: [] })),
     api(`${CMS}/telephony/config`).catch(() => null),
+    api(`${CRM}/customers?limit=50`).catch(() => ({ items: [] })),
   ]);
   if (!fp) { body.innerHTML = `<div class="card"><p class="hint">Unhold is not reachable.</p></div>`; return; }
   const stat = (label, value) => `<div class="stat"><div class="stat-label">${label}</div>
     <div class="stat-value">${value}</div></div>`;
+  const flatAccounts = [];
+  for (const c of (custDir.items || [])) {
+    for (const a of (c.accounts || [])) {
+      flatAccounts.push({
+        account_id: a.account_id,
+        customer_name: c.name || c.full_name || c.customer_full_name || "Customer",
+        program_name: a.program_name || a.programme_code || a.program_id || c.program_id || "",
+        dpd: a.dpd || 0,
+      });
+    }
+  }
+  const studioHtml = typeof window.renderLiveVoiceStudioHtml === "function"
+    ? window.renderLiveVoiceStudioHtml(flatAccounts)
+    : "";
   const telCard = telCfg ? `
     <div class="card" style="margin-top:16px">
       <div class="card-head">
@@ -3946,6 +3961,8 @@ async function renderFootprint() {
       </div>
     </div>` : "";
   body.innerHTML = `
+    ${studioHtml}
+    <div id="call-detail" style="margin-bottom:16px"></div>
     <div class="card"><div class="grid grid-4">
       ${stat("Sessions", fp.sessions)}
       ${stat("Contained", `${fp.contained} (${fp.sessions ? Math.round(fp.contained * 100 / fp.sessions) : 0}%)`)}

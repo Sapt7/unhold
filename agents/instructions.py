@@ -154,7 +154,18 @@ def make_dynamic_instruction(role_header: str):
         policy_brief = state.get("program_policy_brief", "")
         task_brief = state.get("outbound_task_brief", "")
         account_id = state.get("account_id", "")
+        is_live_voice = bool(state.get("is_live_voice"))
         parts = [role_header]
+        if is_live_voice:
+            parts.append(
+                "\n--- VOICE & ACCENT ---\n"
+                "Speak strictly in a natural, warm, professional Indian English accent "
+                "(like an Indian banking support specialist from Bengaluru or Mumbai) — "
+                "never use an American, British, or Australian accent. "
+                "Pronounce Indian names and currency naturally in Indian English "
+                "(e.g., 'rupees 12,450', 'lakhs', 'thousands'). "
+                "If the customer speaks in Hindi or Hinglish, respond naturally in Hindi or Hinglish with an authentic Indian accent."
+            )
         if account_id:
             parts.append(f"\nACTIVE ACCOUNT_ID: {account_id}")
         if policy_brief:

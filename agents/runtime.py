@@ -23,7 +23,7 @@ from google.genai import types
 from sqlalchemy import func, select
 
 from agents.config import ADK_APP_NAME, ADK_LIVE_MODEL, ADK_TEXT_MODEL, has_gemini_api_key
-from agents.inbound import build_inbound_root_agent
+from agents.inbound import build_inbound_live_voice_agent, build_inbound_root_agent
 from agents.instructions import build_outbound_task_brief, build_program_policy_brief
 from agents import guardrails
 from agents.outbound import risk_and_offers
@@ -159,9 +159,9 @@ def _ensure_voice_session(
 
 def _build_agent(mode: str, *, live: bool = False):
     mdl = ADK_LIVE_MODEL if live else ADK_TEXT_MODEL
-    if mode == "PRE_DUE_REMINDER":
+    if mode in ("PRE_DUE_REMINDER", "OUTBOUND_PRE_DUE_REMINDER"):
         return build_pre_due_reminder_agent(model=mdl)
-    if mode == "COLLECTIONS_OTS":
+    if mode in ("COLLECTIONS_OTS", "OUTBOUND_COLLECTIONS_OTS"):
         return build_collections_ots_agent(model=mdl)
     if mode == "SURPLUS_REFUND":
         return build_surplus_refund_agent(model=mdl)
@@ -169,6 +169,8 @@ def _build_agent(mode: str, *, live: bool = False):
         return build_dispute_form_agent(model=mdl)
     if mode in risk_and_offers.BUILDERS:
         return risk_and_offers.BUILDERS[mode](model=mdl)
+    if live:
+        return build_inbound_live_voice_agent(model=mdl)
     return build_inbound_root_agent(model=mdl)
 
 
@@ -275,6 +277,14 @@ def _local_policy_fallback(
         res = escalate_to_human_agent(message)
         actions.append({"tool": "escalate_to_human_agent", "result": res})
         return "I have escalated your session to a human specialist right away.", actions
+
+    status_q = _status_query_code(low)
+    if status_q:
+        qres = answer_customer_query(account_id, status_q)
+        actions.append({"tool": "answer_customer_query", "result": qres})
+        return (f"[{status_q.replace('_', ' ').title()}] "
+                f"{json.dumps(qres.get('result', {}), default=str)} "
+                f"(Logged Query SR: {qres.get('service_request_id')})", actions)
 
     if ("promise" in low or "ptp" in low or "will pay" in low) and task_id:
         amt = _extract_inr_paise(message, default_paise=100000)
@@ -419,6 +429,37 @@ def _local_policy_fallback(
         f"(Logged Query SR: {qres.get('service_request_id')})",
         actions,
     )
+
+
+_ASKING = ("status", "did i", "have i", "what", "when", "why", "which", "show",
+           "tell me", "am i", "do i", "is my", "was my", "how much", "history", "?")
+
+
+def _status_query_code(low: str) -> str | None:
+    """Questions that would otherwise fall into a request branch (settle, waive,
+    promise, limit) or that no keyword covered."""
+    asking = any(w in low for w in _ASKING)
+    if ("did you call" in low or "you called" in low or "was this call" in low
+            or "call from the bank" in low or "really the bank" in low):
+        return "CALL_VERIFICATION"
+    if "offer" in low and asking:
+        return "PRE_APPROVED_OFFERS"
+    if "waiv" in low and ("eligib" in low or "will my" in low or "how much more" in low
+                          or "qualify" in low):
+        return "FEE_WAIVER_ELIGIBILITY"
+    if asking and "waiv" not in low and ("interest" in low or "finance charge" in low
+                   or "late payment charge" in low or "late fee" in low):
+        return "INTEREST_CHARGE_EXPLANATION"
+    if asking and ("promise" in low or "ptp" in low):
+        return "PROMISE_TO_PAY_STATUS"
+    if asking and ("settlement" in low or "ots" in low.split()):
+        return "SETTLEMENT_STATUS"
+    if "limit" in low and ("history" in low or "changed" in low or "reduced" in low
+                           or "went down" in low or "went up" in low):
+        return "LIMIT_CHANGE_HISTORY"
+    if "consent" in low:
+        return "CONSENTS_ON_FILE"
+    return None
 
 
 def _gated_request(account_id: str, code: str, message: str, params: dict | None = None,
@@ -737,12 +778,16 @@ async def run_live_voice_session(
                 "account_id": account_id,
                 "program_policy_brief": policy_brief,
                 "outbound_task_brief": task_brief,
+                "is_live_voice": True,
             },
         )
         queue = LiveRequestQueue()
+        from agents.config import build_live_speech_config
+
         run_config = RunConfig(
             streaming_mode=StreamingMode.BIDI,
             response_modalities=["AUDIO"],
+            speech_config=build_live_speech_config(),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )

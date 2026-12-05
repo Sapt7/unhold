@@ -151,6 +151,21 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
             }
             for ln in loans_raw
         ]
+        bills_raw = view.get("bills") or []
+        bills = [
+            b if isinstance(b, dict) else {
+                "bill_id": getattr(b, "bill_id", None),
+                "bill_number": getattr(b, "bill_number", None),
+                "statement_date": b.statement_date.isoformat() if getattr(b, "statement_date", None) else None,
+                "payment_due_date": b.payment_due_date.isoformat() if getattr(b, "payment_due_date", None) else None,
+                "total_amount_due_paise": getattr(b, "total_amount_due_paise", 0),
+                "minimum_amount_due_paise": getattr(b, "minimum_amount_due_paise", 0),
+                "amount_paid_paise": getattr(b, "amount_paid_paise", 0),
+                "bill_status": getattr(b, "bill_status", None),
+                "is_current": getattr(b, "is_current", False),
+            }
+            for b in bills_raw[:5]
+        ]
         return {
             "ok": True,
             "account_id": account_id,
@@ -158,6 +173,8 @@ def get_account_overview(account_id: str) -> dict[str, Any]:
             "lifecycle": lifecycle,
             "balance": bal,
             "limits": view.get("limits") if isinstance(view.get("limits"), dict) else {},
+            "latest_bill": bills[0] if bills else None,
+            "recent_bills": bills,
             "delinquency": delinq,
             "cards": cards,
             "loans": loans,

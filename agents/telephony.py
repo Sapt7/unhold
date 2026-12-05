@@ -338,12 +338,16 @@ async def run_twilio_media_stream(websocket: WebSocket) -> None:
                 "account_id": account_id,
                 "program_policy_brief": policy_brief,
                 "outbound_task_brief": task_brief,
+                "is_live_voice": True,
             },
         )
         queue = LiveRequestQueue()
+        from agents.config import build_live_speech_config
+
         run_config = RunConfig(
             streaming_mode=StreamingMode.BIDI,
             response_modalities=["AUDIO"],
+            speech_config=build_live_speech_config(),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )

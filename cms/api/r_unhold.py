@@ -518,6 +518,7 @@ async def adk_live_voice(
     mode: str = "INBOUND",
     session_id: str | None = None,
     task_id: str | None = None,
+    caller_verified: bool = True,
 ):
     from agents.runtime import run_live_voice_session
 
@@ -541,7 +542,12 @@ async def adk_live_voice(
         session.close()
 
     await run_live_voice_session(
-        websocket, account_id, session_id=session_id, mode=mode, task_id=task_id
+        websocket,
+        account_id,
+        session_id=session_id,
+        mode=mode,
+        task_id=task_id,
+        caller_verified=caller_verified,
     )
 
 
