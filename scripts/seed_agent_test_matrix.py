@@ -177,7 +177,7 @@ def _attach_standard_policies(client: TestClient, program_id: str, programme_cod
             "policy_setup_type": "SUPPORT",
             "applies_to_category": "COMPLAINT",
             "catalogue_code": "*",
-            "tagged_deterministic_policy_code": "SR_PERMISSIBLE_CHARGEBACK",
+            "tagged_deterministic_policy_code": "DELINQUENCY_BLOCK_CODE_V1",  # same parent as cms/seed.py
             "allow_all_complaints": True,
             "agent_instructions": (
                 "Base policy: Accept and log ANY type of customer complaint into the system. "

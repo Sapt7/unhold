@@ -102,6 +102,18 @@ _AGENT_META = {
     ),
 }
 _AGENT_META.update(risk_and_offers.AGENT_META)
+_AGENT_META["OF_OFFERS"] = (
+    "outbound.of_offers",
+    "Product Offer Studio Agent",
+    "Outbound product-offer agent configured in Agent Studio (talk track, offer fields, intent capture)",
+    ["OFFER_PRESENTMENT", "INTENT_CAPTURE"],
+)
+_AGENT_META["CV_COLLECTIONS"] = (
+    "outbound.cv_collections",
+    "Collections Studio Agent",
+    "Outbound collections agent configured in Agent Studio (stages, fields, actions, guardrails)",
+    ["COLLECTIONS", "PTP_CAPTURE", "CALLBACK", "PAYMENT_LINK"],
+)
 
 
 def _ensure_voice_agent(db, mode: str) -> VoiceAgent:
@@ -163,8 +175,14 @@ def _ensure_voice_session(
         return vs.voice_session_id, agent.agent_code
 
 
-def _build_agent(mode: str, *, live: bool = False):
+def _build_agent(mode: str, *, live: bool = False, task_id: str | None = None):
     mdl = ADK_LIVE_MODEL if live else ADK_TEXT_MODEL
+    if mode == "CV_COLLECTIONS":
+        from agents import collections_sim
+        return collections_sim.build_agent(task_id, model=mdl)
+    if mode == "OF_OFFERS":
+        from agents import offer_sim
+        return offer_sim.build_agent(task_id, model=mdl)
     if mode in ("PRE_DUE_REMINDER", "OUTBOUND_PRE_DUE_REMINDER"):
         return build_pre_due_reminder_agent(model=mdl)
     if mode in ("COLLECTIONS_OTS", "OUTBOUND_COLLECTIONS_OTS"):
@@ -272,6 +290,12 @@ def _local_policy_fallback(
     low = message.lower()
     actions: list[dict[str, Any]] = []
 
+    if mode == "CV_COLLECTIONS":
+        from agents import collections_sim
+        return collections_sim.fallback(account_id, message, task_id)
+    if mode == "OF_OFFERS":
+        from agents import offer_sim
+        return offer_sim.fallback(account_id, message, task_id)
     if mode == "SURPLUS_REFUND":
         return _surplus_fallback(message, task_id)
     if mode == "DISPUTE_FORM":
@@ -653,7 +677,9 @@ async def run_agent_turn(
         customer_turn_id = await asyncio.to_thread(_record_turn_sync, vs_id, "CUSTOMER", message)
         policy_brief = await asyncio.to_thread(build_program_policy_brief, account_id)
         task_brief = await asyncio.to_thread(build_outbound_task_brief, task_id) if task_id else ""
-        engine_used = "google_adk_gemini" if has_gemini_api_key() else "adk_local_policy_router"
+        from agents.collections_sim import FORCE_FALLBACK
+        use_model = has_gemini_api_key() and not FORCE_FALLBACK.get()
+        engine_used = "google_adk_gemini" if use_model else "adk_local_policy_router"
         tool_traces: list[dict[str, Any]] = []
         #: What gets stored: tool_traces plus arguments and latency. Kept apart so the
         #: /chat response shape does not change.
@@ -666,8 +692,8 @@ async def run_agent_turn(
             # A high-severity care signal: no automation on this turn.
             engine_used = "care_handoff"
             reply_text = check.care_reply
-        elif has_gemini_api_key():
-            agent = _build_agent(mode_u, live=False)
+        elif use_model:
+            agent = _build_agent(mode_u, live=False, task_id=task_id)
             runner = Runner(
                 agent=agent,
                 app_name=ADK_APP_NAME,
@@ -804,7 +830,7 @@ async def run_live_voice_session(
             "engine": "gemini_live",
             "model": ADK_LIVE_MODEL,
         })
-        agent = _build_agent(mode_u, live=True)
+        agent = _build_agent(mode_u, live=True, task_id=task_id)
         runner = Runner(agent=agent, app_name=ADK_APP_NAME, session_service=_SESSION_SERVICE)
         policy_brief = await asyncio.to_thread(build_program_policy_brief, account_id)
         task_brief = await asyncio.to_thread(build_outbound_task_brief, task_id) if task_id else ""

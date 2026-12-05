@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from cms.api import (r_accounts, r_admin, r_billing, r_blockcodes, r_care, r_config,
                      r_customers, r_catalogue, r_delinquency, r_disputes, r_fees,
                      r_jobs, r_actions, r_ledger, r_loans, r_offers, r_operations, r_search,
+                     r_collections_voice, r_offer_voice,
                      r_simulator, r_telephony, r_unhold, r_workbench)
 from cms.core.config import BASE_DIR, settings
 from cms.core.db import init_db
@@ -214,7 +215,7 @@ def health():
 for module in (r_customers, r_accounts, r_care, r_admin, r_ledger, r_billing, r_fees, r_loans,
                r_blockcodes, r_delinquency, r_config, r_jobs, r_disputes,
                r_actions, r_catalogue, r_search, r_simulator, r_telephony, r_unhold,
-               r_workbench, r_offers, r_operations):
+               r_workbench, r_offers, r_operations, r_collections_voice, r_offer_voice):
     app.include_router(module.router, prefix=settings.api_prefix)
 
 app.include_router(crm_router, prefix="/api")

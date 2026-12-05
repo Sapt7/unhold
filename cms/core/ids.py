@@ -86,6 +86,14 @@ PREFIXES = {
     "signal": "sig",
     "offer": "ofr",
     "offer_batch": "ofb",
+    "cv_agent": "cva",
+    "cv_version": "cvv",
+    "cv_campaign": "cvc",
+    "cv_contact": "cvx",
+    "cv_attempt": "cvt",
+    "cv_intent": "cvi",
+    "cv_follow_up": "cvf",
+    "cv_preference": "cvp",
 }
 
 

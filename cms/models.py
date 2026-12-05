@@ -1785,4 +1785,5 @@ class Offer(Base, TimestampMixin):
 
 # Registered at the end so the mapper classes exist before the listeners attach.
 import cms.models_agent  # noqa: E402,F401  (voice agent platform tables)
+import cms.models_collections  # noqa: E402,F401  (collections voice agents & campaigns)
 import cms.core.numbers  # noqa: E402,F401

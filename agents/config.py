@@ -19,11 +19,17 @@ ADK_LIVE_VOICE_NAME = os.getenv("ADK_LIVE_VOICE_NAME", "Kore")
 
 
 def build_live_speech_config():
-    """Return Gemini Live SpeechConfig pinned to Indian English (en-IN) by default."""
+    """Return Gemini Live SpeechConfig pinned to Indian English (en-IN) by default.
+
+    Native-audio models pick the language from the audio and reject an explicit
+    language code (the Live API closes the call with 1007), so it is left out
+    for them.
+    """
     from google.genai import types
 
+    language = None if "native-audio" in ADK_LIVE_MODEL else (ADK_LIVE_LANGUAGE_CODE or None)
     return types.SpeechConfig(
-        language_code=ADK_LIVE_LANGUAGE_CODE,
+        language_code=language,
         voice_config=types.VoiceConfig(
             prebuilt_voice_config=types.PrebuiltVoiceConfig(
                 voice_name=ADK_LIVE_VOICE_NAME
