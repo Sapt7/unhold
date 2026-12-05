@@ -35,7 +35,7 @@ from app import app
 from cms.core import clock
 from cms.core.db import session_scope
 from cms.core.ids import new
-from cms.models import (Account, BeneficiaryBankAccount, Bill, Customer,
+from cms.models import (Account, BeneficiaryBankAccount, Bill, Card, Customer,
                         Delinquency, FeeCharge, Policy, Product, Program)
 from cms.seed import (BLOCK_CODES, FEE_POLICIES, OTHER_POLICIES,
                       PROGRAM_CC, PROGRAM_CL, PROGRAM_PL, WAIVER_POLICIES,
@@ -262,10 +262,13 @@ def build_test_matrix() -> dict[str, Any]:
         manifest["simulation_id"] = sim_id
 
         def _add(prog_code: str, name: str, mobile: str, limit_paise: int = 15_000_000) -> str:
+            # Synthetic, deterministic DOB so an agent can verify the persona in tests.
+            dob = date(1975, 1, 1) + timedelta(days=int(mobile[-4:]) % 9000)
             r = _must(client.post(f"{CMS}/simulations/{sim_id}/accounts", json={
                 "program_id": prog_ids[prog_code],
                 "customer_name": name,
                 "mobile": mobile,
+                "dob": dob.isoformat(),
                 "allocated_limit_paise": limit_paise,
                 "cash_limit_paise": limit_paise // 4,
             }))
@@ -447,9 +450,14 @@ def build_test_matrix() -> dict[str, Any]:
                 bal = LedgerService(db).balance(aid)
                 delinq = db.query(Delinquency).filter_by(account_id=aid).first()
                 eff_bc = BlockCodeService(db).effective(aid)
+                card = db.query(Card).filter_by(account_id=aid).first()
                 manifest["personas"].append({
                     "persona": label,
                     "customer_name": cust.customer_full_name,
+                    # Verification inputs for evals (synthetic data only).
+                    "dob": cust.customer_dob.isoformat() if cust.customer_dob else None,
+                    "mobile_last4": cust.customer_mobile_number[-4:],
+                    "card_last4": card.card_last_four_digits if card else None,
                     "account_id": aid,
                     "account_number": acc.account_number,
                     "program": prog.program_name,

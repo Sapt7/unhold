@@ -33,6 +33,12 @@ from crm.api import router as crm_router
 
 logger = logging.getLogger(__name__)
 
+# Mask card numbers, account numbers, mobiles, e-mails and birth dates in every log
+# record from here on, whatever logger emits it (including tracebacks).
+from cms.core.pii import install_log_masking  # noqa: E402
+
+install_log_masking()
+
 TAGS_METADATA = [
     {"name": "Customer Management", "description": "Relationships and per-program customers."},
     {"name": "Authorisation", "description": "Spend requests. Places a hold; posts nothing."},

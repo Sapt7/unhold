@@ -74,6 +74,14 @@ PREFIXES = {
     "communication": "comm",
     "voice_turn": "vtrn",
     "reward": "rwd",
+    "agent_version": "agv",
+    "prompt_component": "prc",
+    "tool_call": "tcl",
+    "span": "spn",
+    "customer_memory": "cmem",
+    "eval_case": "evc",
+    "eval_run": "evr",
+    "eval_result": "evs",
 }
 
 

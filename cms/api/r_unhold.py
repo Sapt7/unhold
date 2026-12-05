@@ -19,6 +19,7 @@ from cms.api.deps import actor, db, idempotency_key, run_operation
 from cms.core.errors import ApiError, Conflict, NotFound, PolicyDenied, ValidationFailed
 from cms.core.ids import new
 from cms.core.security import authenticate
+from cms.core.pii import mask_text
 from cms.models import (Customer, OutboundCampaignTask, VoiceAction, VoiceAgent, VoiceSession,
                         VoiceTurn)
 from cms.services.campaigns import CampaignService
@@ -149,7 +150,7 @@ def _session(s: VoiceSession) -> dict:
             "ended_at": s.ended_at.isoformat() if s.ended_at else None,
             "duration_seconds": s.duration_seconds, "status": s.session_status,
             "intent": s.intent, "outcome": s.outcome, "sentiment": s.sentiment,
-            "summary": s.summary, "escalated": s.escalated}
+            "summary": mask_text(s.summary), "escalated": s.escalated}
 
 
 @router.get("/sessions/{session_id}", summary="A call and everything the agent did")
@@ -174,12 +175,12 @@ def session_detail(session_id: str, db_session: Session = Depends(db)):
                          "action_type": a.action_type,
                          "reference_type": a.reference_type,
                          "reference_id": a.reference_id,
-                         "description": a.description,
+                         "description": mask_text(a.description),
                          "amount_paise": a.amount_paise,
                          "operation_id": _operation_for(db_session, a),
                          "acted_at": a.acted_at.isoformat()} for a in actions],
             "transcript": [{"turn_id": t.turn_id, "sequence_no": t.sequence_no,
-                            "speaker": t.speaker, "text": t.text,
+                            "speaker": t.speaker, "text": mask_text(t.text),
                             "voice_action_id": t.voice_action_id,
                             "spoken_at": t.spoken_at.isoformat()}
                            for t in db_session.scalars(

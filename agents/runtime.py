@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -43,7 +45,11 @@ from agents.tools import (
 )
 from cms.core.db import session_scope
 from cms.core.ids import new
+from cms.core.pii import mask_text
 from cms.models import Account, OutboundCampaignTask, VoiceAction, VoiceAgent, VoiceSession
+from cms.services.conversation_store import ConversationStore
+
+logger = logging.getLogger(__name__)
 
 
 def _build_session_service():
@@ -469,7 +475,7 @@ def _finalize_turn_sync(vs_id: str, reply_text: str) -> list[dict[str, Any]]:
     with session_scope() as db:
         vs = db.get(VoiceSession, vs_id)
         if vs:
-            vs.summary = reply_text[:400]
+            vs.summary = mask_text(reply_text)[:400]
             if not vs.outcome:
                 vs.outcome = "RESOLVED"
         actions = list(
@@ -496,8 +502,41 @@ def _close_voice_session_sync(vs_id: str) -> None:
     with session_scope() as db:
         vs = db.get(VoiceSession, vs_id)
         if vs and vs.session_status == "ACTIVE":
-            vs.session_status = "COMPLETED"
-            vs.ended_at = datetime.now(timezone.utc)
+            ConversationStore(db).close_session(vs_id)
+
+
+def _record_turn_sync(vs_id: str, speaker: str, text: str,
+                      agent_code: str | None = None) -> str | None:
+    """Store one masked utterance. Tracing must never break a customer turn."""
+    try:
+        with session_scope() as db:
+            return ConversationStore(db).append_turn(
+                vs_id, speaker, text, agent_code=agent_code).turn_id
+    except Exception:
+        logger.exception("could not record %s turn for %s", speaker, vs_id)
+        return None
+
+
+def _record_tool_calls_sync(vs_id: str, agent_code: str, turn_id: str | None,
+                            calls: list[dict[str, Any]]) -> None:
+    """Store each tool call with its arguments (when the engine exposes them),
+    result, outcome and latency. Failures are logged, never raised."""
+    for call in calls:
+        try:
+            result = call.get("result")
+            failed = isinstance(result, dict) and result.get("ok") is False
+            with session_scope() as db:
+                ConversationStore(db).record_tool_call(
+                    vs_id, agent_code=agent_code, tool_name=call["tool"],
+                    arguments=call.get("arguments"), result=result,
+                    status="ERROR" if failed else "OK", turn_id=turn_id,
+                    error_code=str(result.get("error"))[:48] if failed and result.get("error") else None,
+                    latency_ms=call.get("latency_ms"),
+                    operation_id=result.get("operation_id") if isinstance(result, dict) else None,
+                    service_request_id=(result.get("service_request_id")
+                                        if isinstance(result, dict) else None))
+        except Exception:
+            logger.exception("could not record tool call %s for %s", call.get("tool"), vs_id)
 
 
 async def run_agent_turn(
@@ -525,10 +564,14 @@ async def run_agent_turn(
     tok_acc = CURRENT_ACCOUNT_ID.set(account_id)
 
     try:
+        customer_turn_id = await asyncio.to_thread(_record_turn_sync, vs_id, "CUSTOMER", message)
         policy_brief = await asyncio.to_thread(build_program_policy_brief, account_id)
         task_brief = await asyncio.to_thread(build_outbound_task_brief, task_id) if task_id else ""
         engine_used = "google_adk_gemini" if has_gemini_api_key() else "adk_local_policy_router"
         tool_traces: list[dict[str, Any]] = []
+        #: What gets stored: tool_traces plus arguments and latency. Kept apart so the
+        #: /chat response shape does not change.
+        recorded_calls: list[dict[str, Any]] = []
         reply_text = ""
 
         if has_gemini_api_key():
@@ -556,6 +599,7 @@ async def run_agent_turn(
 
             content = types.Content(role="user", parts=[types.Part(text=message)])
             chunks: list[str] = []
+            pending: dict[str, list[tuple[dict[str, Any], float]]] = {}
             async for event in runner.run_async(
                 user_id=account_id,
                 session_id=vs_id,
@@ -566,15 +610,30 @@ async def run_agent_turn(
                     for part in event.content.parts:
                         if getattr(part, "text", None):
                             chunks.append(part.text)
+                        if getattr(part, "function_call", None):
+                            fc = part.function_call
+                            pending.setdefault(fc.name, []).append(
+                                (dict(fc.args or {}), time.monotonic()))
                         if getattr(part, "function_response", None):
                             fr = part.function_response
                             tool_traces.append({"tool": fr.name, "result": fr.response})
+                            args, started = (pending.get(fr.name) or [({}, None)]).pop(0)
+                            recorded_calls.append({
+                                "tool": fr.name, "result": fr.response, "arguments": args,
+                                "latency_ms": (int((time.monotonic() - started) * 1000)
+                                               if started is not None else None)})
             reply_text = "\n".join(c for c in chunks if c).strip() or "Action completed."
         else:
             reply_text, tool_traces = await asyncio.to_thread(
                 _local_policy_fallback, account_id, message, mode=mode_u, task_id=task_id
             )
+            # The keyword router does not expose call arguments: stored as not captured.
+            recorded_calls = [{"tool": t["tool"], "result": t.get("result"), "arguments": None}
+                              for t in tool_traces]
 
+        await asyncio.to_thread(_record_tool_calls_sync, vs_id, agent_code,
+                                customer_turn_id, recorded_calls)
+        await asyncio.to_thread(_record_turn_sync, vs_id, "AGENT", reply_text, agent_code)
         logged_actions = await asyncio.to_thread(_finalize_turn_sync, vs_id, reply_text)
 
         return {
